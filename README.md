@@ -33,6 +33,11 @@ see `PROTOCOL.md` v0.2 for the normative contract.)
 - **Max 8 participants per room**, enforced at token issuance.
 - No analytics, no third-party scripts/fonts, nothing persisted to
   disk/DB/localStorage (rooms live in server memory; see SECURITY.md).
+- **Fast landing** — static files served gzip + strong-ETag/304 (vendor
+  `max-age=3600, must-revalidate`, other assets `no-cache`), and the
+  LiveKit client is lazily imported only on intent (Create/Join focus,
+  Enable camera/mic) or when joining — a plain landing view transfers
+  zero vendor bytes. See Performance below and `docs/EVAL_RESULTS.md` §6.
 
 ## Quick start (local demo)
 
@@ -124,6 +129,31 @@ reflection, and leave propagation. Passing `tools/livekit-server` setup
 as above is required first; see `docs/EVAL_RESULTS.md` for recorded
 results and the harness's own disclosed limitations (e.g. decoded-frame
 counters used instead of directly readable `bytesReceived`).
+
+### Performance
+
+```bash
+npm run perf
+```
+
+`npm run perf` (`test/perf.mjs`, Stage 7) boots its own alt-port stack
+(app `:3002`, LiveKit `7883–7885` — never the demo ports) and measures,
+on loopback with headless Chrome + fake media: cold landing
+(DOMContentLoaded/load, per-resource transfer sizes), token latency,
+paired join→Connected→first-frame timings, repeat-visit transfers, and
+steady-state stats. It prints a human table plus a machine-readable
+summary (raw runs to `/tmp/loopcall-perf-results.json`, not committed) —
+see the harness header for the token-limiter batching it does between
+runs. **Rig caveat:** loopback/fake-media numbers are for same-rig
+relative deltas only, never WAN claims.
+
+Stage-7 before/after tables (baseline → gzip+ETag caching → lazy
+LiveKit load, with reviewer reruns and the rejected dynacast /
+parallel-publish experiments) live in
+[`docs/EVAL_RESULTS.md` §6](docs/EVAL_RESULTS.md#6-stage-7--performance):
+the win is landing bytes (zero vendor bytes before intent; ~0 B vendor
+on repeat within cache), while join/first-frame medians were
+essentially unchanged — there is no "100× faster" end-to-end claim.
 
 ## Production deployment
 
