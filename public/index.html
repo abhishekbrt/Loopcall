@@ -129,9 +129,46 @@
     <div id="local-pip" class="local-pip">
       <video id="local-preview" class="mirrored" autoplay muted playsinline aria-label="Your video (mirror image)"></video>
       <div id="local-avatar" class="avatar" hidden aria-hidden="true"></div>
-      <p class="tile-label"><span class="tile-name">You</span></p>
+      <p class="tile-label"><span id="local-hand-badge" class="hand-badge" hidden>✋<span class="sr-only">hand raised</span></span><span class="tile-name">You</span></p>
     </div>
   </main>
+
+  <aside id="chat-panel" class="chat-panel" hidden aria-label="Chat">
+    <div class="panel-head">
+      <h2>Chat</h2>
+      <button type="button" id="btn-close-chat" class="btn small" aria-label="Close chat">Close</button>
+    </div>
+    <div id="chat-messages" class="chat-messages" role="log" aria-live="polite" aria-label="Chat messages"></div>
+    <p class="hint chat-history-note">Messages are live only — there is no chat history. People who join later won’t see earlier messages.</p>
+    <form id="form-chat" class="chat-form" novalidate>
+      <label for="chat-input" class="sr-only">Message</label>
+      <input id="chat-input" type="text" maxlength="500" autocomplete="off" placeholder="Type a message…">
+      <button type="submit" id="btn-send-chat" class="btn primary small">Send</button>
+    </form>
+  </aside>
+
+  <section id="stats-panel" class="stats-panel" hidden aria-labelledby="stats-heading">
+    <div class="panel-head">
+      <h2 id="stats-heading">Call stats</h2>
+      <button type="button" id="btn-close-stats" class="btn small" aria-label="Close stats">Close</button>
+    </div>
+    <div id="stats-list" class="stats-list"></div>
+    <p class="hint">Bitrate is measured from byte counters between polls (≈1s sample).</p>
+  </section>
+
+  <div id="reaction-popover" class="reaction-popover" hidden role="group" aria-label="Send a reaction">
+    <button type="button" class="reaction-btn" data-emoji="👍" aria-label="Send 👍 reaction">👍</button>
+    <button type="button" class="reaction-btn" data-emoji="❤️" aria-label="Send ❤️ reaction">❤️</button>
+    <button type="button" class="reaction-btn" data-emoji="😂" aria-label="Send 😂 reaction">😂</button>
+    <button type="button" class="reaction-btn" data-emoji="🎉" aria-label="Send 🎉 reaction">🎉</button>
+    <button type="button" class="reaction-btn" data-emoji="👏" aria-label="Send 👏 reaction">👏</button>
+    <button type="button" class="reaction-btn" data-emoji="🔥" aria-label="Send 🔥 reaction">🔥</button>
+  </div>
+
+  <div id="share-pill" class="share-pill" hidden>
+    <span>You’re sharing your screen</span>
+    <button type="button" id="btn-stop-share" class="btn small" aria-label="Stop sharing your screen">Stop sharing</button>
+  </div>
 
   <div class="control-bar" role="toolbar" aria-label="Call controls">
     <button type="button" id="btn-mic" class="btn control" aria-pressed="false" aria-label="Mute microphone">
@@ -139,6 +176,21 @@
     </button>
     <button type="button" id="btn-camera" class="btn control" aria-pressed="false" aria-label="Turn camera off">
       <span class="control-text">Camera off</span>
+    </button>
+    <button type="button" id="btn-share" class="btn control" aria-pressed="false" aria-label="Share screen" title="Share a window, screen or tab">
+      <span class="control-text">Share screen</span>
+    </button>
+    <button type="button" id="btn-chat" class="btn control" aria-pressed="false" aria-expanded="false" aria-controls="chat-panel" aria-label="Chat">
+      <span class="control-text">Chat</span><span id="chat-unread" class="badge" hidden aria-hidden="true">0</span>
+    </button>
+    <button type="button" id="btn-react" class="btn control" aria-pressed="false" aria-haspopup="true" aria-expanded="false" aria-controls="reaction-popover" aria-label="Send reaction">
+      <span class="control-text">React</span>
+    </button>
+    <button type="button" id="btn-hand" class="btn control" aria-pressed="false" aria-label="Raise hand">
+      <span class="control-text">Raise hand</span>
+    </button>
+    <button type="button" id="btn-stats" class="btn control" aria-pressed="false" aria-expanded="false" aria-controls="stats-panel" aria-label="Show call stats">
+      <span class="control-text">Stats</span>
     </button>
     <button type="button" id="btn-leave" class="btn control danger" aria-label="Leave call">
       <span class="control-text">Leave</span>
