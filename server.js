@@ -74,11 +74,28 @@ function sendNotFound(res, isHead) {
 }
 
 function getLiveKitConfig() {
-  return {
-    url: process.env.LIVEKIT_URL || 'ws://localhost:7880',
-    key: process.env.LIVEKIT_API_KEY || 'devkey',
-    secret: process.env.LIVEKIT_API_SECRET || 'secret',
-  };
+  const url = process.env.LIVEKIT_URL || 'ws://localhost:7880';
+  const key = process.env.LIVEKIT_API_KEY || '';
+  const secret = process.env.LIVEKIT_API_SECRET || '';
+  if ((key && !secret) || (!key && secret)) {
+    throw new Error('LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be set together');
+  }
+  if (!key && !secret) {
+    // Dev placeholder credentials are loopback-only; a partial or
+    // non-loopback configuration must fail closed, never silently
+    // fall back to devkey/secret against a remote LiveKit.
+    let hostname = '';
+    try {
+      hostname = new URL(url).hostname;
+    } catch {
+      hostname = '';
+    }
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(hostname)) {
+      throw new Error('LIVEKIT_API_KEY/SECRET required for non-loopback LIVEKIT_URL');
+    }
+    return { url, key: 'devkey', secret: 'secret' };
+  }
+  return { url, key, secret };
 }
 
 // RoomServiceClient expects an http(s) host; LiveKit URLs are ws(s)://.
@@ -96,9 +113,9 @@ function liveKitHttpHost(url) {
 function sanitizeName(name) {
   if (typeof name !== 'string') return 'Guest';
   // Strip control chars and Unicode bidi / zero-width / format chars:
-  // U+0000-U+001F, U+007F-U+009F (controls), U+200B-U+200F, U+202A-U+202E,
-  // U+2060-U+2064, U+FEFF.
-  const stripped = name.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, '');
+  // U+0000-U+001F, U+007F-U+009F (controls), U+061C, U+180E,
+  // U+200B-U+200F, U+202A-U+202E, U+2060-U+206F, U+FEFF.
+  const stripped = name.replace(/[\u0000-\u001F\u007F-\u009F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '');
   const trimmed = stripped.trim();
   if (!trimmed) return 'Guest';
   // Slice to 24 code points so surrogate pairs are never split.
@@ -348,7 +365,11 @@ async function handleToken(req, res, ip) {
     sendJson(res, 502, SERVICE_UNAVAILABLE, false);
     return;
   }
-  if (Array.isArray(participants) && participants.length >= MAX_PARTICIPANTS) {
+  if (!Array.isArray(participants)) {
+    sendJson(res, 502, SERVICE_UNAVAILABLE, false);
+    return;
+  }
+  if (participants.length >= MAX_PARTICIPANTS) {
     sendJson(res, 403, GENERIC_403, false);
     return;
   }
@@ -431,6 +452,12 @@ const server = http.createServer(async (req, res) => {
 module.exports = { server };
 
 if (require.main === module) {
+  try {
+    getLiveKitConfig();
+  } catch (err) {
+    console.error(err && err.message ? err.message : 'invalid LiveKit configuration');
+    process.exit(1);
+  }
   const port = process.env.PORT ? Number(process.env.PORT) : 3000;
   const listenPort = Number.isFinite(port) && port >= 0 ? port : 3000;
   server.listen(listenPort, '0.0.0.0', () => {
