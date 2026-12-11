@@ -2,7 +2,11 @@
 // SPA: `/` landing, `/r/:roomId` lobby + call. Media via vendored livekit-client.
 // Name/PIN live in JS memory only (never localStorage); reloaded pages re-ask in the lobby.
 // All user-controlled strings are rendered with textContent only.
-import { Room, RoomEvent, Track } from '/vendor/livekit-client.esm.mjs';
+//
+// The vendored LiveKit bundle (~1.5 MB) is deliberately NOT imported at
+// landing load: it is dynamically imported on user intent (landing/lobby
+// button focus or pointerdown, and unconditionally started when camera/mic
+// preview is enabled) so a cold landing page fetches zero vendor bytes.
 
 const ROOM_ID_RE = /^[a-z0-9]{12}$/;
 const DATA_TOPIC = 'loopcall';
@@ -15,6 +19,7 @@ const state = {
   name: '',
   pin: '',
   roomId: '',
+  lk: null, // loaded LiveKit module namespace (see loadLiveKit); null until intent/join
   audioOnly: false,
   previewStream: null,
   room: null,
@@ -33,6 +38,21 @@ const state = {
   statsPrev: new Map(),
   statsRows: new Map(),
 };
+
+// ---- lazy LiveKit loader (cached promise; cleared on failure for retry) ----
+let lkPromise = null;
+function loadLiveKit() {
+  if (state.lk) return Promise.resolve(state.lk);
+  if (!lkPromise) {
+    lkPromise = import('/vendor/livekit-client.esm.mjs')
+      .then((mod) => { state.lk = mod; return mod; })
+      .catch((err) => { lkPromise = null; state.lk = null; throw err; });
+  }
+  return lkPromise;
+}
+function preloadLiveKit() {
+  void loadLiveKit().catch(() => { /* join flow surfaces/retry-imports failures */ });
+}
 
 const $ = (sel) => document.querySelector(sel);
 const els = {
@@ -399,6 +419,9 @@ function handleMediaError(err, audioOnlyWanted) {
 }
 
 async function enableMedia(audioOnlyWanted) {
+  // Start fetching the LiveKit bundle in parallel with getUserMedia preview;
+  // not awaited here — the join flow awaits the same cached promise.
+  preloadLiveKit();
   if (!hasMediaDevices()) {
     handleMediaError(null, audioOnlyWanted);
     return false;
@@ -434,6 +457,15 @@ $('#btn-lobby-mic-only').addEventListener('click', async () => {
 });
 els.audioOnly.addEventListener('change', () => { state.audioOnly = els.audioOnly.checked; });
 
+// Intent preloads: focusing/pressing a primary button starts the vendor
+// fetch early, but a plain landing view (no interaction) fetches zero vendor
+// bytes. No idle/background preload — that would defeat the landing win.
+[els.createBtn, $('#btn-join-room'), els.enableMediaBtn, $('#btn-lobby-mic-only'), $('#btn-join-call')].forEach((btn) => {
+  if (!btn) return;
+  btn.addEventListener('focus', preloadLiveKit);
+  btn.addEventListener('pointerdown', preloadLiveKit);
+});
+
 // ---- call tiles ----
 function makeMicIcon() {
   const NS = 'http://www.w3.org/2000/svg';
@@ -463,10 +495,10 @@ function makeMicIcon() {
 }
 
 function audioPublication(participant) {
-  if (!participant || !participant.trackPublications) return null;
+  if (!participant || !participant.trackPublications || !state.lk) return null;
   let found = null;
   participant.trackPublications.forEach((pub) => {
-    if (pub.kind === Track.Kind.Audio) found = pub;
+    if (pub.kind === state.lk.Track.Kind.Audio) found = pub;
   });
   return found;
 }
@@ -480,12 +512,14 @@ function updateMicIndicator(tile, participant) {
 
 // ---- tile helpers (camera tile + separate screen-share tile) ----
 function isScreenSharePublication(pub, track) {
-  return !!((pub && pub.source === Track.Source.ScreenShare)
-    || (track && track.source === Track.Source.ScreenShare));
+  if (!state.lk) return false;
+  return !!((pub && pub.source === state.lk.Track.Source.ScreenShare)
+    || (track && track.source === state.lk.Track.Source.ScreenShare));
 }
 function isScreenShareAudioPublication(pub, track) {
-  return !!((pub && pub.source === Track.Source.ScreenShareAudio)
-    || (track && track.source === Track.Source.ScreenShareAudio));
+  if (!state.lk) return false;
+  return !!((pub && pub.source === state.lk.Track.Source.ScreenShareAudio)
+    || (track && track.source === state.lk.Track.Source.ScreenShareAudio));
 }
 function tileMapFor(isShare) {
   return isShare ? state.shareTiles : state.tiles;
@@ -630,6 +664,8 @@ function removeTile(participant) {
 }
 
 function attachTrackToTile(participant, track, publication) {
+  if (!state.lk) return; // only reachable via join-flow events, which load lk first
+  const Track = state.lk.Track;
   const isShareVideo = track.kind === Track.Kind.Video && isScreenSharePublication(publication, track);
   const isShareAudio = track.kind === Track.Kind.Audio && isScreenShareAudioPublication(publication, track);
   const tile = ensureTile(participant, isShareVideo || isShareAudio);
@@ -670,6 +706,8 @@ function attachTrackToTile(participant, track, publication) {
 }
 
 function detachTrackFromTile(participant, track, publication) {
+  if (!state.lk) return; // only reachable via join-flow events, which load lk first
+  const Track = state.lk.Track;
   const isShareVideo = track.kind === Track.Kind.Video && isScreenSharePublication(publication, track);
   const isShareAudio = track.kind === Track.Kind.Audio && isScreenShareAudioPublication(publication, track);
   if (isShareVideo) {
@@ -704,14 +742,16 @@ function localMicEnabled() {
   const lp = state.room && state.room.localParticipant;
   if (!lp) return false;
   if (typeof lp.isMicrophoneEnabled === 'function') return lp.isMicrophoneEnabled();
-  const pub = lp.getTrackPublication && lp.getTrackPublication(Track.Source.Microphone);
+  if (!state.lk) return false;
+  const pub = lp.getTrackPublication && lp.getTrackPublication(state.lk.Track.Source.Microphone);
   return !!(pub && pub.track && !pub.isMuted);
 }
 function localCameraEnabled() {
   const lp = state.room && state.room.localParticipant;
   if (!lp) return false;
   if (typeof lp.isCameraEnabled === 'function') return lp.isCameraEnabled();
-  const pub = lp.getTrackPublication && lp.getTrackPublication(Track.Source.Camera);
+  if (!state.lk) return false;
+  const pub = lp.getTrackPublication && lp.getTrackPublication(state.lk.Track.Source.Camera);
   return !!(pub && pub.track && !pub.isMuted);
 }
 
@@ -730,8 +770,8 @@ function updateLocalPip() {
   const lp = state.room && state.room.localParticipant;
   let cameraTrack = null;
   let muted = true;
-  if (lp && lp.getTrackPublication) {
-    const pub = lp.getTrackPublication(Track.Source.Camera);
+  if (lp && lp.getTrackPublication && state.lk) {
+    const pub = lp.getTrackPublication(state.lk.Track.Source.Camera);
     if (pub) { cameraTrack = pub.track || null; muted = !!pub.isMuted; }
   }
   if (cameraTrack && !muted) {
@@ -930,7 +970,8 @@ function screenShareSupported() {
 function localScreenSharePublication() {
   const lp = state.room && state.room.localParticipant;
   if (!lp || !lp.getTrackPublication) return null;
-  try { return lp.getTrackPublication(Track.Source.ScreenShare) || null; } catch { return null; }
+  if (!state.lk) return null;
+  try { return lp.getTrackPublication(state.lk.Track.Source.ScreenShare) || null; } catch { return null; }
 }
 const shareEndedWatched = new WeakSet();
 function watchShareTrackEnded(pub) {
@@ -1014,6 +1055,8 @@ async function pollStats() {
   state.statsInflight = true;
   const seen = new Set();
   try {
+    if (!state.lk) return; // stats only poll inside a call, where lk is loaded
+    const Track = state.lk.Track;
     const room = state.room;
     const participants = [];
     if (room.localParticipant) participants.push({ p: room.localParticipant, local: true });
@@ -1208,7 +1251,8 @@ function setConnStatus(text, kind) {
 }
 
 // ---- join call ----
-async function publishLocalTracks(room) {
+async function publishLocalTracks(room, lk) {
+  const Track = lk.Track; // lk is the module awaited in the join flow
   const lp = room.localParticipant;
   const livePreviewTracks = state.previewStream
     ? state.previewStream.getTracks().filter((t) => t.readyState === 'live')
@@ -1248,7 +1292,9 @@ async function publishLocalTracks(room) {
   }
 }
 
-async function connectToRoom(url, token) {
+async function connectToRoom(url, token, lk) {
+  state.lk = lk;
+  const { Room, RoomEvent, Track } = lk;
   showView('call');
   els.callHeading.focus({ preventScroll: true });
   els.callBanner.hidden = true;
@@ -1325,7 +1371,7 @@ async function connectToRoom(url, token) {
   // Preview is now owned by the call PiP; release the lobby element.
   els.lobbyPreview.srcObject = null;
 
-  await publishLocalTracks(room);
+  await publishLocalTracks(room, lk);
   if (state.room !== room) return;
 
   // Reconcile participants/tracks that arrived during connect (idempotent).
@@ -1361,14 +1407,28 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
   try {
     const payload = { roomId: state.roomId, name };
     if (pin) payload.pin = pin;
-    let result;
+    // Fetch the join token and load LiveKit in parallel (the bundle may
+    // already be in flight from Enable-media/intent preload). The token
+    // promise is wrapped so a network failure stays distinguishable from
+    // an import failure, which Promise.all would otherwise conflate.
+    let lk;
+    let tokenResult;
     try {
-      result = await postToken(payload);
+      const tokenPromise = postToken(payload).then(
+        (r) => r,
+        () => ({ res: null, data: null, networkError: true })
+      );
+      [lk, tokenResult] = await Promise.all([loadLiveKit(), tokenPromise]);
     } catch {
+      // loadLiveKit has cleared its cached promise, so a retry re-imports.
+      showError(els.lobbyJoinError, 'Couldn’t load the call components just now. Check your connection and try again.');
+      return;
+    }
+    if (tokenResult.networkError) {
       showError(els.lobbyJoinError, 'Couldn’t join the call just now. Check your connection and try again.');
       return;
     }
-    const { res, data } = result;
+    const { res, data } = tokenResult;
     if (res.status === 403) {
       showError(els.lobbyJoinError, 'Room not found or PIN wrong — check the link/code and try again.');
       return;
@@ -1382,7 +1442,7 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
       return;
     }
     try {
-      await connectToRoom(data.url, data.token);
+      await connectToRoom(data.url, data.token, lk);
     } catch (err) {
       console.warn('LoopCall: connect failed', err && err.name);
       // Tear down any half-connected room so it can’t keep publishing or
