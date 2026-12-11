@@ -91,6 +91,49 @@
         <p id="lobby-preview-empty" class="hint preview-empty">No camera preview yet. Press “Enable camera &amp; mic” to check your devices — nothing is published to the call until you press “Join call”.</p>
       </div>
 
+      <div id="effects-lobby-slot">
+      <div id="effects-panel" class="effects-panel" role="region" aria-label="Video effects">
+        <h2 class="effects-heading">Video effects</h2>
+        <div class="effects-grid">
+          <div class="effects-field">
+            <label for="fx-filter">Filter</label>
+            <select id="fx-filter" name="fx-filter">
+              <option value="none" selected>None</option>
+              <option value="grayscale">Grayscale</option>
+              <option value="sepia">Sepia</option>
+              <option value="invert">Invert</option>
+              <option value="warm">Warm</option>
+              <option value="cool">Cool</option>
+              <option value="vivid">Vivid</option>
+            </select>
+          </div>
+          <div class="effects-field">
+            <label for="fx-bg">Background</label>
+            <select id="fx-bg" name="fx-bg">
+              <option value="none" selected>None</option>
+              <option value="blur">Blur background</option>
+              <option value="solid">Solid colour</option>
+              <option value="gradient-studio">Gradient — studio</option>
+              <option value="gradient-sunset">Gradient — sunset</option>
+            </select>
+          </div>
+          <div class="effects-field">
+            <label for="fx-key">Key colour <span class="optional">(background to remove)</span></label>
+            <div class="effects-color-row">
+              <input type="color" id="fx-key" name="fx-key" value="#00ff00">
+              <button type="button" id="fx-sample" class="btn small">Sample my background</button>
+            </div>
+          </div>
+          <div class="effects-field">
+            <label for="fx-bgcolor">Background colour</label>
+            <input type="color" id="fx-bgcolor" name="fx-bgcolor" value="#3b82f6">
+          </div>
+        </div>
+        <p class="hint effects-hint">Background replacement works best with a plain solid wall behind you. Blur keeps the center of the frame sharp.</p>
+        <p id="fx-status" class="hint fx-status" role="status"></p>
+      </div>
+      </div>
+
       <p id="lobby-media-error" class="error" role="alert" hidden></p>
       <div id="lobby-mic-only-row" hidden>
         <button type="button" id="btn-lobby-mic-only" class="btn">Try microphone only</button>
@@ -170,12 +213,17 @@
     <button type="button" id="btn-stop-share" class="btn small" aria-label="Stop sharing your screen">Stop sharing</button>
   </div>
 
+  <div id="effects-dock" class="effects-dock"></div>
+
   <div class="control-bar" role="toolbar" aria-label="Call controls">
     <button type="button" id="btn-mic" class="btn control" aria-pressed="false" aria-label="Mute microphone">
       <span class="control-text">Mute mic</span>
     </button>
     <button type="button" id="btn-camera" class="btn control" aria-pressed="false" aria-label="Turn camera off">
       <span class="control-text">Camera off</span>
+    </button>
+    <button type="button" id="btn-effects" class="btn control" aria-pressed="false" aria-expanded="false" aria-controls="effects-panel" aria-label="Show video effects" title="Video effects">
+      <span class="control-text">Effects</span>
     </button>
     <button type="button" id="btn-share" class="btn control" aria-pressed="false" aria-label="Share screen" title="Share a window, screen or tab">
       <span class="control-text">Share screen</span>
@@ -197,6 +245,9 @@
     </button>
   </div>
 </section>
+
+<!-- Hidden raw-camera source for local video effects (never published directly). -->
+<video id="fx-source" class="fx-source-video" muted playsinline aria-hidden="true" tabindex="-1"></video>
 
 <script type="module" src="/app.js"></script>
 </body>
