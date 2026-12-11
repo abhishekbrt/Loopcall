@@ -1,5 +1,9 @@
 node_modules/
 .env
+.env.production
+deploy/.env.production
+deploy/livekit.generated.yaml
+deploy/caddy.generated.yaml
 *.log
 .DS_Store
 test-results/
