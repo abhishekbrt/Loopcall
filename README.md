@@ -125,6 +125,17 @@ as above is required first; see `docs/EVAL_RESULTS.md` for recorded
 results and the harness's own disclosed limitations (e.g. decoded-frame
 counters used instead of directly readable `bytesReceived`).
 
+## Production deployment
+
+Deployment-ready Docker + HTTPS configs live in `deploy/` (`Dockerfile`,
+Compose stack, LiveKit + Caddy configs) with the full runbook in
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md): a single Linux VM with a public
+IP serving the app over HTTPS, LiveKit signaling over `wss://`, and media
+via LiveKit's embedded TURN. **Not yet deployed anywhere public** — a live
+deployment still needs your own VM + domain (three DNS records, firewall
+ports, real secrets in a VM-local `deploy/.env`); the local quick start
+above remains the supported demo path until that checklist is run.
+
 ## Architecture (summary)
 
 Full contract: [`PROTOCOL.md`](PROTOCOL.md) (v0.2, LiveKit SFU).
