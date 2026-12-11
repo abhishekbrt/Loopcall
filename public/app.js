@@ -117,6 +117,17 @@ const els = {
   sharePill: $('#share-pill'),
   btnStopShare: $('#btn-stop-share'),
   localHandBadge: $('#local-hand-badge'),
+  effectsPanel: $('#effects-panel'),
+  effectsDock: $('#effects-dock'),
+  effectsLobbySlot: $('#effects-lobby-slot'),
+  fxFilter: $('#fx-filter'),
+  fxBg: $('#fx-bg'),
+  fxKey: $('#fx-key'),
+  fxBgColor: $('#fx-bgcolor'),
+  fxSample: $('#fx-sample'),
+  fxStatus: $('#fx-status'),
+  btnEffects: $('#btn-effects'),
+  fxSource: $('#fx-source'),
 };
 
 // Default lobby empty-preview copy (restored whenever there is no audio-only preview).
@@ -198,6 +209,10 @@ function stopStreamTracks(stream) {
 function stopPreview() {
   stopStreamTracks(state.previewStream);
   state.previewStream = null;
+  // Stage-8: detach (never stop here) the hidden effects source, and pause
+  // the local loop in the lobby — the raw track it drew from just stopped.
+  detachFxSourceVideo();
+  if (!state.room) stopFxLoop();
   if (els.lobbyPreview) els.lobbyPreview.srcObject = null;
   if (els.lobbyPreviewWrap) els.lobbyPreviewWrap.classList.remove('has-preview');
   if (els.lobbyPreviewEmpty) els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
@@ -214,10 +229,26 @@ function attachLobbyPreview() {
     return;
   }
   if (live.some((t) => t.kind === 'video')) {
-    els.lobbyPreview.srcObject = state.previewStream;
+    const videoTrack = state.previewStream.getVideoTracks().find((t) => t.readyState === 'live') || null;
+    if (videoTrack && fxIsActive()) {
+      // Stage-8: preview shows the locally processed stream; the hidden
+      // source video is fed the raw track (also used for "Sample").
+      try { startFxLoop(videoTrack); } catch { /* loop errors surface via fx status */ }
+      if (fxState.processedStream && fxState.processedTrack && fxState.processedTrack.readyState === 'live') {
+        els.lobbyPreview.srcObject = fxState.processedStream;
+        try { const pp = els.lobbyPreview.play(); if (pp && typeof pp.catch === 'function') pp.catch(() => { /* autoplay attr normally handles this */ }); } catch { /* noop */ }
+      } else {
+        els.lobbyPreview.srcObject = state.previewStream;
+      }
+    } else {
+      if (videoTrack) ensureFxSource(videoTrack); // feeds "Sample my background" even with no effect on
+      els.lobbyPreview.srcObject = state.previewStream;
+    }
     els.lobbyPreviewWrap.classList.add('has-preview');
     els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
   } else {
+    detachFxSourceVideo();
+    stopFxLoop();
     // Audio-only preview: no video to show — don’t fake a black preview box;
     // keep the hint visible with audio-only copy instead.
     els.lobbyPreview.srcObject = null;
@@ -1226,6 +1257,7 @@ document.addEventListener('click', (ev) => {
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Escape') return;
   if (reactionPopoverOpen()) { setReactionOpen(false); if (els.btnReact) els.btnReact.focus(); }
+  else if (fxState.effectsOpen && els.effectsPanel && els.effectsDock && els.effectsPanel.parentElement === els.effectsDock) { setEffectsOpen(false); if (els.btnEffects) els.btnEffects.focus(); }
   else if (state.statsOpen) setStatsOpen(false);
   else if (state.chatOpen) setChatOpen(false, true);
 });
@@ -1250,6 +1282,535 @@ if (els.btnShare) els.btnShare.addEventListener('click', () => { void toggleScre
 if (els.btnStopShare) els.btnStopShare.addEventListener('click', () => { void toggleScreenShare(); });
 if (els.btnStats) els.btnStats.addEventListener('click', () => setStatsOpen(!state.statsOpen));
 if (els.btnCloseStats) els.btnCloseStats.addEventListener('click', () => { setStatsOpen(false); els.btnStats.focus(); });
+
+// ---- Stage-8 video effects: filters + background replacement ----
+// Local-only canvas processing: a hidden <video> is fed the RAW camera
+// track, frames are drawn to a capped 960x540 canvas at ~30 fps, and
+// canvas.captureStream(30) becomes the published track when an effect is
+// on. No ML segmentation: blur uses a fixed centered ellipse mask, and
+// solid/gradient backgrounds use RGB-distance chroma keying against a
+// key colour (best with a plain solid wall). ctx.filter is unsupported in
+// older Safari, where filter/blur simply degrade to the unfiltered draw.
+const FX_FILTER_PRESETS = {
+  none: '',
+  grayscale: 'grayscale(1)',
+  sepia: 'sepia(0.85)',
+  invert: 'invert(1)',
+  warm: 'sepia(0.35) saturate(1.3) hue-rotate(-10deg)',
+  cool: 'saturate(1.1) hue-rotate(15deg) brightness(1.05)',
+  vivid: 'saturate(1.6) contrast(1.15)',
+};
+const FX_BG_VALUES = new Set(['none', 'blur', 'solid', 'gradient-studio', 'gradient-sunset']);
+const FX_KEY_TH1 = 60;
+const FX_KEY_TH2 = 110;
+function fxNoneSettings() { return { filter: 'none', bg: 'none', keyColor: [0, 255, 0], bgColor: [59, 130, 246] }; }
+const fxState = {
+  settings: fxNoneSettings(),
+  appliedSettings: fxNoneSettings(),
+  effectsOpen: false,
+  applying: false,
+  pendingApply: false,
+  running: false,
+  rafId: null,
+  lastFrameAt: 0,
+  busy: false,
+  lastProcessMs: 0,
+  consecutiveErrors: 0,
+  errorNotified: false,
+  sourceTrack: null,
+  sourceVideoTrack: null,
+  processedTrack: null,
+  processedStream: null,
+  publishedProcessed: false,
+  outCanvas: null, tempCanvas: null, bgCanvas: null,
+  outCtx: null, tempCtx: null, bgCtx: null,
+  width: 0, height: 0,
+  bgDirty: true,
+  bgImageData: null,
+};
+function fxCloneSettings(s) {
+  return { filter: s.filter, bg: s.bg, keyColor: [...s.keyColor], bgColor: [...s.bgColor] };
+}
+function fxIsActive(settings) {
+  const s = settings || fxState.settings;
+  return s.filter !== 'none' || s.bg !== 'none';
+}
+function parseFxHexColor(v, fallback) {
+  const m = /^#([0-9a-f]{6})$/i.exec(v || '');
+  if (!m) return [...fallback];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function fxRgbToHex(rgb) {
+  const part = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return '#' + part(rgb[0]) + part(rgb[1]) + part(rgb[2]);
+}
+function setFxStatus(msg) { if (els.fxStatus) els.fxStatus.textContent = msg || ''; }
+function cameraPublication() {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || !state.lk || !lp.getTrackPublication) return null;
+  try { return lp.getTrackPublication(state.lk.Track.Source.Camera) || null; } catch { return null; }
+}
+function previewVideoTrack() {
+  if (!state.previewStream) return null;
+  return state.previewStream.getVideoTracks().find((t) => t.readyState === 'live') || null;
+}
+function getRawCameraTrack() {
+  const preview = previewVideoTrack();
+  if (preview && preview !== fxState.processedTrack) return preview;
+  if (fxState.sourceTrack && fxState.sourceTrack.readyState === 'live' && fxState.sourceTrack !== fxState.processedTrack) return fxState.sourceTrack;
+  const pub = cameraPublication();
+  const mt = pub && pub.track && pub.track.mediaStreamTrack;
+  if (mt && mt.readyState === 'live' && mt !== fxState.processedTrack) return mt;
+  return null;
+}
+function ensureFxCanvases() {
+  if (fxState.outCanvas) return;
+  fxState.outCanvas = document.createElement('canvas');
+  fxState.tempCanvas = document.createElement('canvas');
+  fxState.bgCanvas = document.createElement('canvas');
+  fxState.outCtx = fxState.outCanvas.getContext('2d', { willReadFrequently: true });
+  fxState.tempCtx = fxState.tempCanvas.getContext('2d', { willReadFrequently: true });
+  fxState.bgCtx = fxState.bgCanvas.getContext('2d', { willReadFrequently: true });
+}
+function fxDesiredSize(w, h) {
+  if (!w || !h) { w = 640; h = 480; }
+  const scale = Math.min(1, 960 / w, 540 / h);
+  const even = (n) => Math.max(16, Math.round((n * scale) / 2) * 2);
+  return { width: even(w), height: even(h) };
+}
+function resizeFxCanvases(w, h) {
+  ensureFxCanvases();
+  if (fxState.width === w && fxState.height === h) return;
+  fxState.width = w; fxState.height = h;
+  fxState.outCanvas.width = w; fxState.outCanvas.height = h;
+  fxState.tempCanvas.width = w; fxState.tempCanvas.height = h;
+  fxState.bgCanvas.width = w; fxState.bgCanvas.height = h;
+  fxState.bgDirty = true;
+  fxState.bgImageData = null;
+}
+function sizeFxForTrack(track) {
+  let w = 0; let h = 0;
+  try {
+    const s = track && track.getSettings ? track.getSettings() : null;
+    if (s && s.width && s.height) { w = s.width; h = s.height; }
+  } catch { /* fall through to video element / defaults */ }
+  if ((!w || !h) && els.fxSource && els.fxSource.videoWidth) { w = els.fxSource.videoWidth; h = els.fxSource.videoHeight; }
+  const d = fxDesiredSize(w, h);
+  resizeFxCanvases(d.width, d.height);
+}
+function ensureFxSource(track) {
+  if (!track || !els.fxSource) return false;
+  fxState.sourceTrack = track;
+  if (fxState.sourceVideoTrack === track && els.fxSource.srcObject) return true;
+  try { els.fxSource.srcObject = new MediaStream([track]); } catch { return false; }
+  fxState.sourceVideoTrack = track;
+  els.fxSource.muted = true;
+  try {
+    const p = els.fxSource.play();
+    if (p && typeof p.catch === 'function') p.catch(() => { /* first frame arrives via rAF once playing */ });
+  } catch { /* not playing yet; draw attempts skip until readyState >= 2 */ }
+  return true;
+}
+function detachFxSourceVideo() {
+  if (els.fxSource) { try { els.fxSource.srcObject = null; } catch { /* noop */ } }
+  fxState.sourceVideoTrack = null;
+  fxState.sourceTrack = null;
+}
+function renderFxBgCanvas() {
+  if (!fxState.bgCtx || !fxState.width || !fxState.height) return;
+  const { width: w, height: h } = fxState;
+  const g = fxState.bgCtx.createLinearGradient(0, 0, 0, h);
+  if (fxState.settings.bg === 'gradient-sunset') {
+    g.addColorStop(0, '#3730a3'); g.addColorStop(0.45, '#db2777');
+    g.addColorStop(0.75, '#ea580c'); g.addColorStop(1, '#f59e0b');
+  } else {
+    g.addColorStop(0, '#64748b'); g.addColorStop(0.55, '#334155'); g.addColorStop(1, '#0f172a');
+  }
+  fxState.bgCtx.filter = 'none';
+  fxState.bgCtx.globalCompositeOperation = 'source-over';
+  fxState.bgCtx.fillStyle = g;
+  fxState.bgCtx.fillRect(0, 0, w, h);
+  try { fxState.bgImageData = fxState.bgCtx.getImageData(0, 0, w, h); } catch { fxState.bgImageData = null; }
+  fxState.bgDirty = false;
+}
+function processFxFrame() {
+  const src = els.fxSource;
+  if (!src || src.readyState < 2 || !src.videoWidth || !src.videoHeight) return false;
+  ensureFxCanvases();
+  const d = fxDesiredSize(src.videoWidth, src.videoHeight);
+  if (d.width !== fxState.width || d.height !== fxState.height) resizeFxCanvases(d.width, d.height);
+  const { width: w, height: h } = fxState;
+  const preset = FX_FILTER_PRESETS[fxState.settings.filter] || '';
+  const bg = fxState.settings.bg;
+  const out = fxState.outCtx;
+  const tmp = fxState.tempCtx;
+  out.globalCompositeOperation = 'source-over';
+  if (bg === 'none') {
+    out.filter = preset;
+    out.drawImage(src, 0, 0, w, h);
+    out.filter = 'none';
+  } else if (bg === 'blur') {
+    out.filter = 'blur(14px)' + (preset ? ' ' + preset : '');
+    out.drawImage(src, 0, 0, w, h);
+    out.filter = 'none';
+    tmp.clearRect(0, 0, w, h);
+    tmp.globalCompositeOperation = 'source-over';
+    tmp.filter = preset;
+    tmp.drawImage(src, 0, 0, w, h);
+    tmp.filter = 'none';
+    // Centered ellipse mask: sharp in the middle, feathered to transparent.
+    tmp.globalCompositeOperation = 'destination-in';
+    const cx = w * 0.5; const cy = h * 0.46; const rx = w * 0.34; const ry = h * 0.48;
+    tmp.save();
+    tmp.translate(cx, cy);
+    tmp.scale(1, ry / rx);
+    const grad = tmp.createRadialGradient(0, 0, 0, 0, 0, rx);
+    grad.addColorStop(0, 'rgba(0,0,0,1)');
+    grad.addColorStop(0.72, 'rgba(0,0,0,1)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    tmp.fillStyle = grad;
+    tmp.fillRect(-rx, -rx, rx * 2, rx * 2);
+    tmp.restore();
+    tmp.globalCompositeOperation = 'source-over';
+    out.drawImage(fxState.tempCanvas, 0, 0);
+  } else {
+    // Solid / gradient: chroma-key the temp frame against the key colour.
+    // NOTE ordering: keying runs on UNFILTERED pixels and the preset filter
+    // is applied to the composite below — filtering first would shift wall
+    // colours away from the key colour and break replacement (e.g. a
+    // grayscale-filtered green wall no longer matches a green key).
+    tmp.clearRect(0, 0, w, h);
+    tmp.globalCompositeOperation = 'source-over';
+    tmp.filter = 'none';
+    tmp.drawImage(src, 0, 0, w, h);
+    const img = tmp.getImageData(0, 0, w, h);
+    const data = img.data;
+    const kr = fxState.settings.keyColor[0]; const kg = fxState.settings.keyColor[1]; const kb = fxState.settings.keyColor[2];
+    const isSolid = bg === 'solid';
+    let bgData = null;
+    if (!isSolid) {
+      if (fxState.bgDirty || !fxState.bgImageData) renderFxBgCanvas();
+      bgData = fxState.bgImageData ? fxState.bgImageData.data : null;
+    }
+    const solidR = fxState.settings.bgColor[0]; const solidG = fxState.settings.bgColor[1]; const solidB = fxState.settings.bgColor[2];
+    const th1sq = FX_KEY_TH1 * FX_KEY_TH1; const th2sq = FX_KEY_TH2 * FX_KEY_TH2;
+    for (let i = 0; i < data.length; i += 4) {
+      const sr = data[i]; const sg = data[i + 1]; const sb = data[i + 2];
+      const dr = sr - kr; const dg = sg - kg; const db = sb - kb;
+      const d2 = dr * dr + dg * dg + db * db;
+      if (d2 >= th2sq) continue; // clearly foreground: keep
+      let br; let bgc; let bb;
+      if (isSolid) { br = solidR; bgc = solidG; bb = solidB; }
+      else if (bgData) { br = bgData[i]; bgc = bgData[i + 1]; bb = bgData[i + 2]; }
+      else { br = solidR; bgc = solidG; bb = solidB; }
+      if (d2 < th1sq) {
+        data[i] = br; data[i + 1] = bgc; data[i + 2] = bb; data[i + 3] = 255;
+      } else {
+        const mix = (Math.sqrt(d2) - FX_KEY_TH1) / (FX_KEY_TH2 - FX_KEY_TH1);
+        data[i] = br * mix + sr * (1 - mix);
+        data[i + 1] = bgc * mix + sg * (1 - mix);
+        data[i + 2] = bb * mix + sb * (1 - mix);
+        data[i + 3] = 255;
+      }
+    }
+    tmp.putImageData(img, 0, 0);
+    out.filter = preset;
+    out.drawImage(fxState.tempCanvas, 0, 0);
+    out.filter = 'none';
+  }
+  return true;
+}
+function handleFxFrameError() {
+  fxState.consecutiveErrors += 1;
+  if (fxState.consecutiveErrors < 3 || !fxState.running) return;
+  stopFxLoop();
+  if (!fxState.errorNotified) {
+    fxState.errorNotified = true;
+    const msg = 'Video effects stopped because processing kept failing. Turn the effect off, or choose a different one.';
+    setFxStatus(msg);
+    announce(msg);
+  }
+  // Fail safe to "none" so a frozen processed track is not left published.
+  if (!fxState.applying) {
+    restoreFxSettings(fxNoneSettings());
+    void reconcileFxPublish().then((ok) => { fxState.appliedSettings = fxCloneSettings(fxState.settings); if (!ok) { /* published track left as-is; user can retry */ } }).catch(() => { /* noop */ });
+  }
+}
+function fxRafLoop(ts) {
+  if (!fxState.running) return;
+  fxState.rafId = requestAnimationFrame(fxRafLoop);
+  if (fxState.busy) return;
+  if (ts - fxState.lastFrameAt < 33) return; // cap at ~30 fps
+  if (fxState.lastProcessMs > 20) { fxState.lastProcessMs = 0; fxState.lastFrameAt = ts; return; } // slow frame: skip one tick
+  fxState.lastFrameAt = ts;
+  fxState.busy = true;
+  const started = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  try {
+    if (processFxFrame()) fxState.consecutiveErrors = 0;
+  } catch { handleFxFrameError(); }
+  finally {
+    fxState.busy = false;
+    fxState.lastProcessMs = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - started;
+  }
+}
+function startFxLoop(track) {
+  ensureFxCanvases();
+  if (track) { ensureFxSource(track); sizeFxForTrack(track); }
+  if (!fxState.processedTrack || fxState.processedTrack.readyState !== 'live') {
+    if (typeof fxState.outCanvas.captureStream !== 'function') throw new Error('canvas captureStream unavailable');
+    const stream = fxState.outCanvas.captureStream(30);
+    fxState.processedStream = stream;
+    fxState.processedTrack = stream.getVideoTracks()[0] || null;
+    try { if (fxState.processedTrack) fxState.processedTrack.contentHint = 'detail'; } catch { /* contentHint unsupported */ }
+  }
+  if (!fxState.running) {
+    fxState.running = true;
+    fxState.errorNotified = false;
+    fxState.consecutiveErrors = 0;
+    fxState.lastFrameAt = 0;
+    fxState.lastProcessMs = 0;
+    fxState.rafId = requestAnimationFrame(fxRafLoop);
+  }
+  try { if (processFxFrame()) fxState.consecutiveErrors = 0; } catch { handleFxFrameError(); }
+}
+function stopFxLoop() {
+  fxState.running = false;
+  if (fxState.rafId !== null) { try { cancelAnimationFrame(fxState.rafId); } catch { /* noop */ } fxState.rafId = null; }
+}
+function teardownProcessedTrack() {
+  stopFxLoop();
+  if (fxState.processedTrack) { try { fxState.processedTrack.stop(); } catch { /* already stopped */ } }
+  fxState.processedTrack = null;
+  fxState.processedStream = null;
+  fxState.publishedProcessed = false;
+}
+function readFxSettingsFromControls() {
+  const filter = (els.fxFilter && FX_FILTER_PRESETS[els.fxFilter.value] !== undefined) ? els.fxFilter.value : 'none';
+  const bg = (els.fxBg && FX_BG_VALUES.has(els.fxBg.value)) ? els.fxBg.value : 'none';
+  fxState.settings = {
+    filter,
+    bg,
+    keyColor: parseFxHexColor(els.fxKey ? els.fxKey.value : '', fxState.settings.keyColor),
+    bgColor: parseFxHexColor(els.fxBgColor ? els.fxBgColor.value : '', fxState.settings.bgColor),
+  };
+  fxState.bgDirty = true;
+}
+function restoreFxSettings(s) {
+  fxState.settings = fxCloneSettings(s);
+  fxState.bgDirty = true;
+  fxState.bgImageData = null;
+  if (els.fxFilter) els.fxFilter.value = s.filter;
+  if (els.fxBg) els.fxBg.value = s.bg;
+  if (els.fxKey) els.fxKey.value = fxRgbToHex(s.keyColor);
+  if (els.fxBgColor) els.fxBgColor.value = fxRgbToHex(s.bgColor);
+  syncEffectsControls();
+}
+// Reconcile the published camera track / lobby preview with fxState.settings.
+// Returns true on success. On failure the caller restores previous settings.
+async function reconcileFxPublish() {
+  const inRoom = !!state.room;
+  if (fxIsActive()) {
+    const src = getRawCameraTrack();
+    if (!src) {
+      stopFxLoop();
+      if (!inRoom) attachLobbyPreview();
+      return true; // effect pre-selected before any camera exists: applies when one appears
+    }
+    startFxLoop(src);
+    if (!inRoom) { attachLobbyPreview(); return true; }
+    if (!localCameraEnabled()) return true; // camera off in-call: engine ready, publishes on camera-on
+    const pub = cameraPublication();
+    if (!pub || !pub.track) return true;
+    if (pub.track.mediaStreamTrack === fxState.processedTrack) { fxState.publishedProcessed = true; return true; }
+    try {
+      await pub.track.replaceTrack(fxState.processedTrack, { userProvidedTrack: true });
+      fxState.publishedProcessed = true;
+      updateLocalPip();
+      return true;
+    } catch (err) {
+      console.warn('LoopCall: replacing camera track with processed track failed', err && err.name);
+      return false;
+    }
+  }
+  // No effect: raw track should be published.
+  stopFxLoop();
+  const pub = cameraPublication();
+  const camOn = inRoom && localCameraEnabled();
+  const wasProcessed = !!(pub && pub.track && fxState.processedTrack && pub.track.mediaStreamTrack === fxState.processedTrack);
+  if (camOn && wasProcessed) {
+    const raw = getRawCameraTrack();
+    const lp = state.room.localParticipant;
+    try {
+      if (raw) {
+        await pub.track.replaceTrack(raw, { userProvidedTrack: true });
+      } else {
+        // Raw source is gone (e.g. processed-from-start join with no live
+        // preview): unpublish the processed track without stopping it,
+        // then let LiveKit acquire a fresh raw camera track.
+        await lp.unpublishTrack(pub.track, false);
+        await lp.setCameraEnabled(true);
+        const fresh = cameraPublication();
+        if (fresh && fresh.track && fresh.track.mediaStreamTrack) fxState.sourceTrack = fresh.track.mediaStreamTrack;
+      }
+    } catch (err) {
+      console.warn('LoopCall: replacing processed track with raw track failed', err && err.name);
+      return false;
+    }
+    fxState.publishedProcessed = false;
+  }
+  teardownProcessedTrack();
+  if (!inRoom) attachLobbyPreview();
+  else if (camOn) { const raw2 = getRawCameraTrack(); if (raw2) ensureFxSource(raw2); updateLocalPip(); }
+  return true;
+}
+async function applyFxWithFallback(prevSettings) {
+  if (fxState.applying) { fxState.pendingApply = true; return false; }
+  fxState.applying = true;
+  try {
+    let ok = false;
+    try { ok = await reconcileFxPublish(); } catch (err) { console.warn('LoopCall: video effect failed', err && err.name); }
+    if (!ok) {
+      restoreFxSettings(prevSettings);
+      try { ok = await reconcileFxPublish(); } catch { ok = false; }
+      if (!ok) {
+        restoreFxSettings(fxNoneSettings());
+        fxState.appliedSettings = fxNoneSettings();
+        stopFxLoop();
+        try { await reconcileFxPublish(); } catch { /* leave the currently published track as-is */ }
+        const msg = 'That video effect could not be applied, so it was turned off.';
+        setFxStatus(msg);
+        announce(msg);
+      } else {
+        const msg = 'That video effect could not be applied — your previous setting was kept.';
+        setFxStatus(msg);
+        announce(msg);
+      }
+    }
+    if (ok) {
+      fxState.appliedSettings = fxCloneSettings(fxState.settings);
+      if (fxIsActive()) setFxStatus(getRawCameraTrack() ? 'Video effect on.' : 'Effect selected — it will apply when your camera is on.');
+      else setFxStatus('');
+    }
+    syncEffectsControls();
+    return ok;
+  } finally {
+    fxState.applying = false;
+    if (fxState.pendingApply) {
+      fxState.pendingApply = false;
+      const prev2 = fxCloneSettings(fxState.appliedSettings);
+      readFxSettingsFromControls();
+      void applyFxWithFallback(prev2);
+    }
+  }
+}
+function onFxControlChanged() {
+  const prev = fxCloneSettings(fxState.appliedSettings);
+  readFxSettingsFromControls();
+  syncEffectsControls();
+  void applyFxWithFallback(prev);
+}
+async function sampleFxBackground() {
+  const track = getRawCameraTrack();
+  if (!track) {
+    const msg = 'Turn your camera on first, then sample your background.';
+    setFxStatus(msg); announce(msg); return;
+  }
+  ensureFxCanvases();
+  ensureFxSource(track);
+  sizeFxForTrack(track);
+  const src = els.fxSource;
+  if (src && src.readyState < 2) {
+    await Promise.race([
+      new Promise((res) => { src.addEventListener('loadeddata', res, { once: true }); }),
+      new Promise((res) => { setTimeout(res, 600); }),
+    ]);
+  }
+  if (!src || src.readyState < 2 || !src.videoWidth || !src.videoHeight) {
+    const msg = 'Camera preview is not ready yet — wait a moment and try sampling again.';
+    setFxStatus(msg); announce(msg); return;
+  }
+  const w = fxState.width; const h = fxState.height;
+  const tmp = fxState.tempCtx;
+  tmp.globalCompositeOperation = 'source-over';
+  tmp.filter = 'none';
+  tmp.clearRect(0, 0, w, h);
+  tmp.drawImage(src, 0, 0, w, h);
+  const patch = Math.max(1, Math.min(16, w, h));
+  const corners = [[0, 0], [w - patch, 0], [0, h - patch], [w - patch, h - patch]];
+  let r = 0; let g = 0; let b = 0; let count = 0;
+  for (const [x, y] of corners) {
+    let data;
+    try { data = tmp.getImageData(x, y, patch, patch).data; } catch { continue; }
+    for (let i = 0; i < data.length; i += 4) { r += data[i]; g += data[i + 1]; b += data[i + 2]; count += 1; }
+  }
+  if (!count) {
+    const msg = 'Couldn’t sample your background from the current frame.';
+    setFxStatus(msg); announce(msg); return;
+  }
+  const key = [Math.round(r / count), Math.round(g / count), Math.round(b / count)];
+  fxState.settings.keyColor = [...key];
+  fxState.appliedSettings.keyColor = [...key];
+  if (els.fxKey) els.fxKey.value = fxRgbToHex(key);
+  const msg = 'Key colour sampled from the corners of your frame: ' + fxRgbToHex(key) + '.';
+  setFxStatus(msg); announce(msg);
+}
+function moveEffectsPanelToLobby() {
+  if (els.effectsPanel && els.effectsLobbySlot && els.effectsPanel.parentElement !== els.effectsLobbySlot) {
+    els.effectsLobbySlot.appendChild(els.effectsPanel);
+  }
+  if (els.effectsPanel) els.effectsPanel.hidden = false;
+  fxState.effectsOpen = false;
+  syncEffectsControls();
+}
+function moveEffectsPanelToCall() {
+  if (els.effectsPanel && els.effectsDock && els.effectsPanel.parentElement !== els.effectsDock) {
+    els.effectsDock.appendChild(els.effectsPanel);
+  }
+  if (els.effectsPanel) els.effectsPanel.hidden = !fxState.effectsOpen;
+}
+function setEffectsOpen(open) {
+  fxState.effectsOpen = !!open;
+  if (els.effectsPanel) {
+    const inDock = !!(els.effectsDock && els.effectsPanel.parentElement === els.effectsDock);
+    els.effectsPanel.hidden = inDock ? !fxState.effectsOpen : false;
+  }
+  syncEffectsControls();
+}
+function syncEffectsControls() {
+  if (!els.btnEffects) return;
+  const open = !!fxState.effectsOpen;
+  const active = fxIsActive();
+  const cameraOffInCall = !!state.room && !localCameraEnabled();
+  els.btnEffects.disabled = cameraOffInCall;
+  if (cameraOffInCall) {
+    els.btnEffects.title = 'Turn your camera on to use video effects';
+    els.btnEffects.setAttribute('aria-label', 'Video effects (turn your camera on first)');
+  } else {
+    els.btnEffects.title = 'Video effects';
+    els.btnEffects.setAttribute('aria-label', open ? 'Hide video effects' : (active ? 'Show video effects (effect on)' : 'Show video effects'));
+  }
+  els.btnEffects.setAttribute('aria-pressed', String(open));
+  els.btnEffects.setAttribute('aria-expanded', String(open));
+}
+function resetFxUiForLeave() {
+  stopFxLoop();
+  teardownProcessedTrack();
+  detachFxSourceVideo();
+  restoreFxSettings(fxNoneSettings());
+  fxState.appliedSettings = fxNoneSettings();
+  fxState.consecutiveErrors = 0;
+  fxState.errorNotified = false;
+  setFxStatus('');
+  moveEffectsPanelToLobby();
+}
+if (els.fxFilter) els.fxFilter.addEventListener('change', onFxControlChanged);
+if (els.fxBg) els.fxBg.addEventListener('change', onFxControlChanged);
+if (els.fxKey) els.fxKey.addEventListener('input', onFxControlChanged);
+if (els.fxBgColor) els.fxBgColor.addEventListener('input', onFxControlChanged);
+if (els.fxSample) els.fxSample.addEventListener('click', () => { void sampleFxBackground(); });
+if (els.btnEffects) els.btnEffects.addEventListener('click', () => setEffectsOpen(!fxState.effectsOpen));
+moveEffectsPanelToLobby();
 
 // ---- connection status ----
 function setConnStatus(text, kind) {
