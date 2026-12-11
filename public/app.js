@@ -1323,8 +1323,11 @@ const fxState = {
   busy: false,
   lastProcessMs: 0,
   consecutiveErrors: 0,
+  consecutiveSuccesses: 0,
   errorNotified: false,
+  strikeRestartUsed: false,
   sourceTrack: null,
+  ownedRawTrack: null,
   sourceVideoTrack: null,
   processedTrack: null,
   processedStream: null,
@@ -1424,6 +1427,37 @@ function detachFxSourceVideo() {
   fxState.sourceVideoTrack = null;
   fxState.sourceTrack = null;
 }
+// Raw-track ownership (Stage-8 fix round): a track that came from the lobby
+// previewStream is owned by stopPreview(); a track LiveKit acquired via
+// setCameraEnabled and that we swapped out with replaceTrack(..., userProvided)
+// is owned by fx (nothing else will stop it). Record ownership at swap-out.
+function fxTrackIsPreviewOwned(track) {
+  return !!(track && state.previewStream && state.previewStream.getVideoTracks().includes(track));
+}
+function recordFxOwnedRawTrack(track) {
+  if (!track || track === fxState.processedTrack || fxTrackIsPreviewOwned(track)) return;
+  const previous = fxState.ownedRawTrack;
+  fxState.ownedRawTrack = track;
+  // Superseded owned track: stop it now unless the engine is still drawing
+  // from it (it would be fxState.sourceTrack in that case).
+  if (previous && previous !== track && previous !== fxState.sourceTrack && !fxTrackIsPreviewOwned(previous)) {
+    try { previous.stop(); } catch { /* already stopped */ }
+  }
+}
+function clearFxOwnedRawTrack(track) {
+  if (!fxState.ownedRawTrack) return;
+  if (!track || fxState.ownedRawTrack === track) fxState.ownedRawTrack = null;
+}
+function noteFxFrameSuccess() {
+  fxState.consecutiveErrors = 0;
+  fxState.consecutiveSuccesses += 1;
+  if (fxState.consecutiveSuccesses >= 10) {
+    // Sustained recovery: allow a future failure to announce again, and
+    // re-arm the one-shot loop restart below.
+    fxState.errorNotified = false;
+    fxState.strikeRestartUsed = false;
+  }
+}
 function renderFxBgCanvas() {
   if (!fxState.bgCtx || !fxState.width || !fxState.height) return;
   const { width: w, height: h } = fxState;
@@ -1514,7 +1548,7 @@ function processFxFrame() {
       if (d2 < th1sq) {
         data[i] = br; data[i + 1] = bgc; data[i + 2] = bb; data[i + 3] = 255;
       } else {
-        const mix = (Math.sqrt(d2) - FX_KEY_TH1) / (FX_KEY_TH2 - FX_KEY_TH1);
+        const mix = (FX_KEY_TH2 - Math.sqrt(d2)) / (FX_KEY_TH2 - FX_KEY_TH1); // band feather: ~100% bg at TH1, ~0% at TH2
         data[i] = br * mix + sr * (1 - mix);
         data[i + 1] = bgc * mix + sg * (1 - mix);
         data[i + 2] = bb * mix + sb * (1 - mix);
@@ -1530,6 +1564,7 @@ function processFxFrame() {
 }
 function handleFxFrameError() {
   fxState.consecutiveErrors += 1;
+  fxState.consecutiveSuccesses = 0;
   if (fxState.consecutiveErrors < 3 || !fxState.running) return;
   stopFxLoop();
   if (!fxState.errorNotified) {
@@ -1538,11 +1573,49 @@ function handleFxFrameError() {
     setFxStatus(msg);
     announce(msg);
   }
-  // Fail safe to "none" so a frozen processed track is not left published.
-  if (!fxState.applying) {
-    restoreFxSettings(fxNoneSettings());
-    void reconcileFxPublish().then((ok) => { fxState.appliedSettings = fxCloneSettings(fxState.settings); if (!ok) { /* published track left as-is; user can retry */ } }).catch(() => { /* noop */ });
+  // Fail safe (see fxFailSafeAfterStrikes). If a reconcile is already in
+  // flight it settles the published track; the loop stays stopped meanwhile.
+  if (!fxState.applying) void fxFailSafeAfterStrikes();
+}
+async function fxFailSafeAfterStrikes() {
+  const prevSettings = fxCloneSettings(fxState.settings);
+  restoreFxSettings(fxNoneSettings());
+  let ok = false;
+  try { ok = await reconcileFxPublish(); } catch { ok = false; }
+  if (ok) {
+    fxState.appliedSettings = fxCloneSettings(fxState.settings);
+    fxState.strikeRestartUsed = false;
+    return;
   }
+  // Replace-back-to-raw failed: the processed track is still the published
+  // one and the loop is stopped, so its last frame would freeze on air.
+  // Restore the effect and restart the loop once on that same processed
+  // track (frames resume into the sender). A second strike-out (before 10
+  // consecutive successes re-arm this) takes the give-up path below.
+  restoreFxSettings(prevSettings);
+  fxState.appliedSettings = fxCloneSettings(prevSettings);
+  if (!fxState.strikeRestartUsed) {
+    const src = getRawCameraTrack();
+    if (src) {
+      fxState.strikeRestartUsed = true;
+      try { startFxLoop(src); return; } catch { /* fall through to give-up */ }
+    }
+  }
+  // Give up: camera-off beats a frozen frame. The loop is stopped and the
+  // processed track is stopped here, so this announcement happens once.
+  restoreFxSettings(fxNoneSettings());
+  fxState.appliedSettings = fxNoneSettings();
+  stopFxLoop();
+  teardownProcessedTrack();
+  const lp = state.room && state.room.localParticipant;
+  if (lp && localCameraEnabled()) {
+    try { await lp.setCameraEnabled(false); } catch { /* already off */ }
+  }
+  syncControls();
+  updateLocalPip();
+  const msg = 'Video effects kept failing, so your camera was turned off instead of freezing. Turn your camera back on when ready.';
+  setFxStatus(msg);
+  announce(msg);
 }
 function fxRafLoop(ts) {
   if (!fxState.running) return;
@@ -1554,7 +1627,7 @@ function fxRafLoop(ts) {
   fxState.busy = true;
   const started = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
   try {
-    if (processFxFrame()) fxState.consecutiveErrors = 0;
+    if (processFxFrame()) noteFxFrameSuccess();
   } catch { handleFxFrameError(); }
   finally {
     fxState.busy = false;
@@ -1573,13 +1646,16 @@ function startFxLoop(track) {
   }
   if (!fxState.running) {
     fxState.running = true;
-    fxState.errorNotified = false;
+    // NOTE: errorNotified is deliberately NOT reset here — it clears only
+    // after >=10 consecutive successful frames (noteFxFrameSuccess), so
+    // camera off/on cycles cannot re-announce the same failure.
     fxState.consecutiveErrors = 0;
+    fxState.consecutiveSuccesses = 0;
     fxState.lastFrameAt = 0;
     fxState.lastProcessMs = 0;
     fxState.rafId = requestAnimationFrame(fxRafLoop);
   }
-  try { if (processFxFrame()) fxState.consecutiveErrors = 0; } catch { handleFxFrameError(); }
+  try { if (processFxFrame()) noteFxFrameSuccess(); } catch { handleFxFrameError(); }
 }
 function stopFxLoop() {
   fxState.running = false;
@@ -1630,8 +1706,10 @@ async function reconcileFxPublish() {
     const pub = cameraPublication();
     if (!pub || !pub.track) return true;
     if (pub.track.mediaStreamTrack === fxState.processedTrack) { fxState.publishedProcessed = true; return true; }
+    const swappedOutRaw = pub.track.mediaStreamTrack;
     try {
       await pub.track.replaceTrack(fxState.processedTrack, { userProvidedTrack: true });
+      recordFxOwnedRawTrack(swappedOutRaw); // no-op for preview-owned tracks; fx-owned otherwise
       fxState.publishedProcessed = true;
       updateLocalPip();
       return true;
@@ -1651,6 +1729,7 @@ async function reconcileFxPublish() {
     try {
       if (raw) {
         await pub.track.replaceTrack(raw, { userProvidedTrack: true });
+        clearFxOwnedRawTrack(raw); // raw is published again: leave/stopPreview ownership paths cover it
       } else {
         // Raw source is gone (e.g. processed-from-start join with no live
         // preview): unpublish the processed track without stopping it,
@@ -1659,6 +1738,7 @@ async function reconcileFxPublish() {
         await lp.setCameraEnabled(true);
         const fresh = cameraPublication();
         if (fresh && fresh.track && fresh.track.mediaStreamTrack) fxState.sourceTrack = fresh.track.mediaStreamTrack;
+        fxState.ownedRawTrack = null; // any previously owned raw had already ended (that's why raw was null)
       }
     } catch (err) {
       console.warn('LoopCall: replacing processed track with raw track failed', err && err.name);
@@ -1762,19 +1842,35 @@ async function sampleFxBackground() {
   const msg = 'Key colour sampled from the corners of your frame: ' + fxRgbToHex(key) + '.';
   setFxStatus(msg); announce(msg);
 }
+function fxPanelHadFocus() {
+  try { return !!(els.effectsPanel && document.activeElement && els.effectsPanel.contains(document.activeElement)); } catch { return false; }
+}
 function moveEffectsPanelToLobby() {
+  const hadFocus = fxPanelHadFocus();
   if (els.effectsPanel && els.effectsLobbySlot && els.effectsPanel.parentElement !== els.effectsLobbySlot) {
     els.effectsLobbySlot.appendChild(els.effectsPanel);
   }
   if (els.effectsPanel) els.effectsPanel.hidden = false;
   fxState.effectsOpen = false;
   syncEffectsControls();
+  // appendChild drops focus to <body> if it was inside the panel; the
+  // leave/landing flows focus their headings right after this, so this
+  // only covers paths without a heading focus. No loop: focusing a
+  // heading never re-enters this function.
+  if (hadFocus && els.lobbyHeading && (!document.activeElement || document.activeElement === document.body)) {
+    try { els.lobbyHeading.focus({ preventScroll: true }); } catch { /* noop */ }
+  }
 }
 function moveEffectsPanelToCall() {
+  const hadFocus = fxPanelHadFocus();
   if (els.effectsPanel && els.effectsDock && els.effectsPanel.parentElement !== els.effectsDock) {
     els.effectsDock.appendChild(els.effectsPanel);
   }
   if (els.effectsPanel) els.effectsPanel.hidden = !fxState.effectsOpen;
+  if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
+    const target = (els.btnEffects && !els.btnEffects.disabled) ? els.btnEffects : els.callHeading;
+    if (target) { try { target.focus({ preventScroll: true }); } catch { /* noop */ } }
+  }
 }
 function setEffectsOpen(open) {
   fxState.effectsOpen = !!open;
@@ -1803,11 +1899,23 @@ function syncEffectsControls() {
 function resetFxUiForLeave() {
   stopFxLoop();
   teardownProcessedTrack();
+  // Stop the fx-owned raw track (LiveKit-acquired, swapped out for the
+  // processed track) — nothing else owns it. Preview-owned tracks are
+  // never recorded here and remain stopPreview()'s to stop (leaveCall runs
+  // stopPreview before this reset, which is why ownership is recorded at
+  // swap-out time rather than re-derived here). Stopping an already-ended
+  // track is a no-op.
+  if (fxState.ownedRawTrack && fxState.ownedRawTrack !== fxState.processedTrack && !fxTrackIsPreviewOwned(fxState.ownedRawTrack)) {
+    try { fxState.ownedRawTrack.stop(); } catch { /* already stopped */ }
+  }
+  fxState.ownedRawTrack = null;
   detachFxSourceVideo();
   restoreFxSettings(fxNoneSettings());
   fxState.appliedSettings = fxNoneSettings();
   fxState.consecutiveErrors = 0;
-  fxState.errorNotified = false;
+  fxState.consecutiveSuccesses = 0;
+  fxState.strikeRestartUsed = false;
+  fxState.errorNotified = false; // full leave/reset: new call, new latch
   setFxStatus('');
   moveEffectsPanelToLobby();
 }
