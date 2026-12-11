@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoopCall — instant browser video calls</title>
+<meta name="description" content="LoopCall: join a video call from a link. No account, no downloads.">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="status-live" class="sr-only" aria-live="polite"></div>
+
+<!-- Landing -->
+<section id="view-landing" class="view" aria-labelledby="landing-heading">
+  <main id="main" class="shell narrow">
+    <p class="wordmark" aria-hidden="true">Loop<span>Call</span></p>
+    <h1 id="landing-heading">Instant video calls, straight from your browser</h1>
+    <p class="lede">No account and nothing to install. Create a room and share the link, or join one with a room code.</p>
+
+    <div class="card-grid">
+      <form id="form-create" class="card" novalidate>
+        <h2>Create a room</h2>
+        <label for="create-name">Display name</label>
+        <input id="create-name" name="name" type="text" autocomplete="nickname" maxlength="24" placeholder="e.g. Alex">
+        <label for="create-pin">Room PIN <span class="optional">(optional)</span></label>
+        <input id="create-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="Optional PIN for this room">
+        <p class="hint">If you set a PIN, everyone joining must enter it. Leave blank for an open room.</p>
+        <p id="create-error" class="error" role="alert" hidden></p>
+        <button id="btn-create" class="btn primary" type="submit">Create room</button>
+      </form>
+
+      <form id="form-join" class="card" novalidate>
+        <h2>Join a room</h2>
+        <label for="join-name">Display name</label>
+        <input id="join-name" name="name" type="text" autocomplete="nickname" maxlength="24" placeholder="e.g. Alex">
+        <label for="join-code">Room code</label>
+        <input id="join-code" name="code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="12-character room code">
+        <label for="join-pin">Room PIN <span class="optional">(if the room has one)</span></label>
+        <input id="join-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN, if required">
+        <p id="join-error" class="error" role="alert" hidden></p>
+        <button id="btn-join-room" class="btn primary" type="submit">Go to lobby</button>
+      </form>
+    </div>
+
+    <p class="hint center">Your camera and microphone are only turned on in the lobby, when you choose — nothing is published until you press “Join call”.</p>
+  </main>
+</section>
+
+<!-- Invalid link -->
+<section id="view-invalid" class="view" hidden aria-labelledby="invalid-heading">
+  <main class="shell narrow">
+    <p class="wordmark" aria-hidden="true">Loop<span>Call</span></p>
+    <div class="card">
+      <h1 id="invalid-heading">This link isn’t valid</h1>
+      <p id="invalid-message">Check that you copied the whole LoopCall link, including the 12-character room code at the end.</p>
+      <p><a class="btn primary" href="/">Go to LoopCall home</a></p>
+    </div>
+  </main>
+</section>
+
+<!-- Lobby -->
+<section id="view-lobby" class="view" hidden aria-labelledby="lobby-heading">
+  <main id="main-lobby" class="shell narrow">
+    <p class="wordmark" aria-hidden="true">Loop<span>Call</span></p>
+    <h1 id="lobby-heading">You’re invited</h1>
+
+    <div class="invite-row">
+      <div>
+        <span class="field-label">Room code</span>
+        <p class="room-code" id="lobby-room-code">—</p>
+      </div>
+      <button type="button" class="btn" data-copy-invite>Copy invite link</button>
+    </div>
+
+    <p id="lobby-no-media-devices" class="notice" hidden>
+      Camera and microphone need a secure connection: open LoopCall over HTTPS or on
+      localhost (this device’s browser blocks media on plain-HTTP addresses). You can
+      still join the call to watch and listen without a camera or microphone.
+    </p>
+
+    <form id="form-lobby" class="card" novalidate>
+      <label for="lobby-name">Display name</label>
+      <input id="lobby-name" name="name" type="text" autocomplete="nickname" maxlength="24" placeholder="e.g. Alex">
+
+      <label for="lobby-pin">Room PIN <span class="optional">(if the room has one)</span></label>
+      <input id="lobby-pin" name="pin" type="password" autocomplete="off" placeholder="PIN, if required">
+
+      <div class="preview-wrap">
+        <video id="lobby-preview" class="mirrored" autoplay muted playsinline aria-label="Your camera preview (mirror image)"></video>
+        <p id="lobby-preview-empty" class="hint preview-empty">No camera preview yet. Press “Enable camera &amp; mic” to check your devices — nothing is published to the call until you press “Join call”.</p>
+      </div>
+
+      <p id="lobby-media-error" class="error" role="alert" hidden></p>
+      <div id="lobby-mic-only-row" hidden>
+        <button type="button" id="btn-lobby-mic-only" class="btn">Try microphone only</button>
+        <p class="hint">Camera access was blocked, but you may still be able to join with audio only.</p>
+      </div>
+
+      <div class="lobby-actions">
+        <button type="button" id="btn-enable-media" class="btn">Enable camera &amp; mic</button>
+        <label class="checkbox-label" for="lobby-audio-only">
+          <input id="lobby-audio-only" type="checkbox">
+          Join without camera (audio only)
+        </label>
+      </div>
+      <p class="hint">Enabling your camera/mic only shows you a local preview. Nothing is sent to anyone until you press “Join call”.</p>
+
+      <p id="lobby-join-error" class="error" role="alert" hidden></p>
+      <button id="btn-join-call" class="btn primary" type="submit">Join call</button>
+    </form>
+  </main>
+</section>
+
+<!-- Call -->
+<section id="view-call" class="view call-view" hidden aria-labelledby="call-heading">
+  <h1 id="call-heading" class="sr-only">LoopCall call in room <span id="call-heading-code"></span></h1>
+  <header class="call-header">
+    <p class="wordmark small" aria-hidden="true">Loop<span>Call</span></p>
+    <p class="call-room">Room <span id="call-room-code" class="room-code-inline">—</span></p>
+    <button type="button" class="btn small" data-copy-invite>Copy invite link</button>
+    <p class="conn-status"><span id="conn-dot" class="conn-dot" aria-hidden="true"></span><span id="conn-status-text">Connecting…</span></p>
+  </header>
+
+  <div id="call-banner" class="call-banner" role="status" hidden>Disconnected — reload to rejoin</div>
+
+  <main id="main-call" class="call-main">
+    <div id="video-grid" class="video-grid" aria-label="Participants"></div>
+    <div id="local-pip" class="local-pip">
+      <video id="local-preview" class="mirrored" autoplay muted playsinline aria-label="Your video (mirror image)"></video>
+      <div id="local-avatar" class="avatar" hidden aria-hidden="true"></div>
+      <p class="tile-label"><span class="tile-name">You</span></p>
+    </div>
+  </main>
+
+  <div class="control-bar" role="toolbar" aria-label="Call controls">
+    <button type="button" id="btn-mic" class="btn control" aria-pressed="false" aria-label="Mute microphone">
+      <span class="control-text">Mute mic</span>
+    </button>
+    <button type="button" id="btn-camera" class="btn control" aria-pressed="false" aria-label="Turn camera off">
+      <span class="control-text">Camera off</span>
+    </button>
+    <button type="button" id="btn-leave" class="btn control danger" aria-label="Leave call">
+      <span class="control-text">Leave</span>
+    </button>
+  </div>
+</section>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
