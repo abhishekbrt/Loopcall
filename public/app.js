@@ -763,6 +763,7 @@ function syncControls() {
   els.btnCamera.setAttribute('aria-pressed', String(!camOn));
   els.btnCamera.setAttribute('aria-label', camOn ? 'Turn camera off' : 'Turn camera on');
   els.btnCamera.querySelector('.control-text').textContent = camOn ? 'Camera off' : 'Camera on';
+  syncShareControls();
   syncHandControls();
 }
 
@@ -987,6 +988,78 @@ if (els.btnHand) els.btnHand.addEventListener('click', async () => {
     announce('Couldn’t update your hand. Please try again.');
   }
 });
+// ---- screen share ----
+function screenShareSupported() {
+  return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+}
+function localScreenSharePublication() {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || !lp.getTrackPublication) return null;
+  try { return lp.getTrackPublication(Track.Source.ScreenShare) || null; } catch { return null; }
+}
+const shareEndedWatched = new WeakSet();
+function watchShareTrackEnded(pub) {
+  const mt = pub && pub.track && pub.track.mediaStreamTrack;
+  if (!mt || shareEndedWatched.has(mt)) return;
+  shareEndedWatched.add(mt);
+  try { mt.contentHint = 'detail'; } catch { /* contentHint unsupported */ }
+  mt.addEventListener('ended', () => {
+    syncShareControls();
+    announce('Screen sharing stopped.');
+  }, { once: true });
+}
+function syncShareControls() {
+  if (!els.btnShare) return;
+  const supported = screenShareSupported();
+  const pub = localScreenSharePublication();
+  const sharing = !!(pub && pub.track && !pub.isMuted);
+  state.sharing = sharing;
+  els.btnShare.disabled = !supported;
+  if (!supported) {
+    els.btnShare.title = "Screen sharing isn't supported in this browser";
+    els.btnShare.setAttribute('aria-label', "Share screen (not supported in this browser)");
+  } else if (!sharing) {
+    els.btnShare.title = 'Share a window, screen or tab';
+    els.btnShare.setAttribute('aria-label', 'Share screen');
+  } else {
+    els.btnShare.title = 'Share a window, screen or tab';
+    els.btnShare.setAttribute('aria-label', 'Stop sharing screen');
+  }
+  els.btnShare.setAttribute('aria-pressed', String(sharing));
+  const textEl = els.btnShare.querySelector('.control-text');
+  if (textEl) textEl.textContent = sharing ? 'Stop sharing' : 'Share screen';
+  if (els.sharePill) els.sharePill.hidden = !sharing;
+}
+async function toggleScreenShare() {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || state.leaving) return;
+  if (!screenShareSupported()) {
+    announce("Screen sharing isn't supported in this browser.");
+    return;
+  }
+  const pub = localScreenSharePublication();
+  const isSharing = !!(pub && pub.track && !pub.isMuted);
+  try {
+    if (isSharing) {
+      await lp.setScreenShareEnabled(false);
+      announce('Screen sharing stopped.');
+    } else {
+      await lp.setScreenShareEnabled(true);
+      watchShareTrackEnded(localScreenSharePublication());
+      announce('You are sharing your screen.');
+    }
+  } catch (err) {
+    const name = (err && err.name) || '';
+    announce(name === 'NotAllowedError'
+      ? 'Screen sharing was cancelled or blocked. Try again and choose a window, screen or tab.'
+      : 'Couldn’t start screen sharing. Please try again.');
+  } finally {
+    syncShareControls();
+  }
+}
+
+if (els.btnShare) els.btnShare.addEventListener('click', () => { void toggleScreenShare(); });
+if (els.btnStopShare) els.btnStopShare.addEventListener('click', () => { void toggleScreenShare(); });
 // ---- connection status ----
 function setConnStatus(text, kind) {
   els.connStatusText.textContent = text;
@@ -1080,8 +1153,14 @@ async function connectToRoom(url, token) {
     if (!participant || participant === room.localParticipant) return;
     handleDataReceived(payload, participant);
   });
-  room.on(RoomEvent.LocalTrackPublished, () => { updateLocalPip(); syncControls(); });
-  room.on(RoomEvent.LocalTrackUnpublished, () => { updateLocalPip(); syncControls(); });
+  room.on(RoomEvent.LocalTrackPublished, (pub) => {
+    updateLocalPip(); syncControls();
+    if (pub && pub.source === Track.Source.ScreenShare) watchShareTrackEnded(pub);
+  });
+  room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
+    updateLocalPip(); syncControls();
+    if (pub && pub.source === Track.Source.ScreenShare) syncShareControls();
+  });
   room.on(RoomEvent.ConnectionStateChanged, (cs) => {
     const s = String(cs).toLowerCase();
     if (state.leaving || state.room !== room) return;
