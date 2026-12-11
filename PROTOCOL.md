@@ -12,9 +12,11 @@ before workers implement against them.
 - HTTP: `GET /` landing (create room / join with code), `GET /r/:roomId` serves
   the same client app (SPA fallback), static files from `public/`.
 - WebSocket: same port, path `/ws`, JSON text messages.
-- Room ids: crypto-random, 8–12 chars `[a-z0-9-]` (server generates on
-  `create`; client may also put a chosen id in the URL). Rooms live in memory
-  only, deleted when empty. Max peers per room: 8 (mesh warning above 6).
+- Room ids: crypto-random, **12 chars** `[a-z0-9-]` (~62 bits, server
+  generates on `create`; client-chosen vanity ids are rejected/length-enforced).
+  Rooms live in memory only, deleted when empty. Max peers per room: 8
+  (mesh warning above 6). Local dev note: use `PORT=3001` on this box
+  (3000 is occupied by an unrelated app).
 
 ## Client → Server
 
@@ -53,7 +55,10 @@ before workers implement against them.
   replays them to a joiner inside `joined` as `history: [...]` (optional field).
 - Validation: names trimmed ≤24 chars (default `Guest`), chat ≤500 chars,
   control chars stripped, unknown/malformed messages → `error`, socket stays open.
-  Basic per-socket rate limiting on chat/signal floods. PIN: if a room was
+  WebSocket frame cap ~64 KB; per-socket token buckets (chat burst ~10 then
+  1/s; signal ~60–120/min); disconnect repeat flooders. Clients MUST render
+  names/chat/emoji with `textContent` only (never `innerHTML`) — server
+  validation alone is not the XSS defense. PIN: if a room was
   created with `pin`, `join` must match (compare in constant time-ish; document limits).
 
 ## WebRTC mesh rules (client)

@@ -1,6 +1,9 @@
 # Architecture decision gate (Stage 1)
 
-Status: **pending research spike** — decision deadline ~35 min after kickoff.
+Status: **LiveKit spike running** (timebox ~25 min, deadline ~35 min after
+kickoff; partial pass = fail). Research synthesis: `docs/RESEARCH.md`.
+Verdict rule: spike PASS → build on LiveKit (PROTOCOL v0.2); any stall →
+mesh PROTOCOL v0.1 unchanged. mediasoup rejected for this timebox.
 
 ## Candidates
 
@@ -17,7 +20,7 @@ Status: **pending research spike** — decision deadline ~35 min after kickoff.
 ## Spike gate (go/no-go, timeboxed)
 
 - [ ] LiveKit server binary runs on this box, serves a room, 2 browser clients
-      publish/subscribe fake-media video.
+      publish/subscribe fake-media video. *(spike in progress)*
 - [ ] If spike passes comfortably → SFU build path for Stage 2+.
 - [ ] If spike stalls → mesh path (PROTOCOL v0.1) with SFU as documented roadmap.
 
