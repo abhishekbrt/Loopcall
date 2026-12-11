@@ -14,7 +14,7 @@ see `PROTOCOL.md` v0.2 for the normative contract.)
 ## Features
 
 - **Instant link rooms, no account** — landing page mints a server-generated
-  room and a shareable `http://localhost:3001/r/<id>` link; joining needs
+  room and a shareable `http://localhost:3000/r/<id>` link; joining needs
   only a display name (and the room PIN, if one was set).
 - **Audio/video calls** — camera + microphone published through the LiveKit
   SFU (single self-hosted server binary; see Architecture below).

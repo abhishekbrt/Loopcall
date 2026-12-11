@@ -15,9 +15,10 @@ From RESEARCH: on the earlier mesh design, media was DTLS-SRTP
 peer-to-peer (relays/signalling see ciphertext + metadata; a malicious
 signalling server could MITM SDP, so it is trusted). On the adopted
 **SFU design, LiveKit terminates DTLS-SRTP per hop** — the self-hosted
-server operator can access media in memory. There is no end-to-end
-encryption (E2EE) in this version. Chat/signalling data is plaintext to
-the SFU. Peers can always record locally what they see/hear; no software
+server operator can access media in memory. End-to-end encryption
+(E2EE) is not enabled in this PROTOCOL v0.2 build (optional LiveKit
+E2EE is roadmap/post-MVP — see Honest gaps). Chat/signalling data is
+plaintext to the SFU. Peers can always record locally what they see/hear; no software
 can prevent that. Room links are bearer credentials: anyone holding the
 link (and PIN, if set) can join as any display name.
 
@@ -108,8 +109,10 @@ Logging / privacy:
 ## Honest gaps (known, not hidden)
 
 - **SFU operator can access media.** DTLS-SRTP terminates at LiveKit per
-  hop; whoever runs the SFU can decrypt media in memory. **No E2EE in
-  v0.1** (this app version; `PROTOCOL.md` defers optional E2EE post-MVP).
+  hop; whoever runs the SFU can decrypt media in memory. **E2EE is not
+  enabled in this v0.2 build** (the SFU terminates DTLS-SRTP per hop;
+  optional LiveKit E2EE is roadmap — `PROTOCOL.md` v0.2: “Optional E2EE
+  is post-MVP”).
   Never claim "the server never sees media" on this path.
 - **Chat is plaintext to the server(s).** Chat/reactions/hand ride
   LiveKit reliable data packets on topic `loopcall`: the self-hosted
@@ -176,7 +179,7 @@ From RESEARCH "Must-fix before any public link", mapped to this codebase.
       room join and rate-limited — never static creds in page JS (that
       is a public open relay).
 - [ ] **coturn hardening**: `denied-peer-ip` for loopback, RFC1918,
-      CGNAT 100.64/10, link-local incl. metadata 169.254.16, multicast,
+      CGNAT 100.64.0.0/10, link-local incl. metadata 169.254.0.0/16, multicast,
       ULA/link-local v6; `no-multicast-peers`; non-zero `user-quota` /
       `total-quota`; **patched coturn**; firewall the relay port range
       (`min-port..max-port`) — forgetting that range is the #1 TURN
