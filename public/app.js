@@ -1,0 +1,912 @@
+// LoopCall Stage-2 client MVP.
+// SPA: `/` landing, `/r/:roomId` lobby + call. Media via vendored livekit-client.
+// Name/PIN live in JS memory only (never localStorage); reloaded pages re-ask in the lobby.
+// All user-controlled strings are rendered with textContent only.
+import { Room, RoomEvent, Track } from '/vendor/livekit-client.esm.mjs';
+
+const ROOM_ID_RE = /^[a-z0-9]{12}$/;
+
+const state = {
+  name: '',
+  pin: '',
+  roomId: '',
+  audioOnly: false,
+  previewStream: null,
+  room: null,
+  tiles: new Map(),
+  joining: false,
+  leaving: false,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const els = {
+  live: $('#status-live'),
+  skipLink: $('#skip-link'),
+  landing: $('#view-landing'),
+  landingHeading: $('#landing-heading'),
+  invalid: $('#view-invalid'),
+  invalidHeading: $('#invalid-heading'),
+  invalidMessage: $('#invalid-message'),
+  lobby: $('#view-lobby'),
+  lobbyHeading: $('#lobby-heading'),
+  lobbyRoomCode: $('#lobby-room-code'),
+  lobbyName: $('#lobby-name'),
+  lobbyPin: $('#lobby-pin'),
+  lobbyPreview: $('#lobby-preview'),
+  lobbyPreviewWrap: $('.preview-wrap'),
+  lobbyPreviewEmpty: $('#lobby-preview-empty'),
+  lobbyMediaError: $('#lobby-media-error'),
+  lobbyJoinError: $('#lobby-join-error'),
+  lobbyNoMediaDevices: $('#lobby-no-media-devices'),
+  micOnlyRow: $('#lobby-mic-only-row'),
+  audioOnly: $('#lobby-audio-only'),
+  enableMediaBtn: $('#btn-enable-media'),
+  createName: $('#create-name'),
+  createPin: $('#create-pin'),
+  createError: $('#create-error'),
+  createBtn: $('#btn-create'),
+  joinName: $('#join-name'),
+  joinCode: $('#join-code'),
+  joinPin: $('#join-pin'),
+  joinError: $('#join-error'),
+  call: $('#view-call'),
+  callHeading: $('#call-heading'),
+  callRoomCode: $('#call-room-code'),
+  callHeadingCode: $('#call-heading-code'),
+  connStatusText: $('#conn-status-text'),
+  connDot: $('#conn-dot'),
+  callBanner: $('#call-banner'),
+  videoGrid: $('#video-grid'),
+  localPreview: $('#local-preview'),
+  localAvatar: $('#local-avatar'),
+  btnMic: $('#btn-mic'),
+  btnCamera: $('#btn-camera'),
+  btnLeave: $('#btn-leave'),
+};
+
+// Default lobby empty-preview copy (restored whenever there is no audio-only preview).
+const PREVIEW_EMPTY_DEFAULT = els.lobbyPreviewEmpty ? els.lobbyPreviewEmpty.textContent : '';
+
+// ---- aria-live announcements (polite, throttled/coalesced) ----
+let lastAnnounceAt = 0;
+let announceTimer = null;
+let pendingAnnounce = null;
+function announceNow(msg) {
+  els.live.textContent = '';
+  setTimeout(() => { els.live.textContent = msg; }, 30);
+  lastAnnounceAt = Date.now();
+}
+function announce(msg) {
+  const now = Date.now();
+  const elapsed = now - lastAnnounceAt;
+  if (elapsed >= 900) {
+    announceNow(msg);
+    return;
+  }
+  pendingAnnounce = msg;
+  clearTimeout(announceTimer);
+  announceTimer = setTimeout(() => {
+    if (pendingAnnounce) {
+      const m = pendingAnnounce;
+      pendingAnnounce = null;
+      announceNow(m);
+    }
+  }, 900 - elapsed);
+}
+
+// ---- small helpers ----
+function showView(name) {
+  els.landing.hidden = name !== 'landing';
+  els.invalid.hidden = name !== 'invalid';
+  els.lobby.hidden = name !== 'lobby';
+  els.call.hidden = name !== 'call';
+  // Skip link always targets the visible view’s <main>.
+  els.skipLink.href = name === 'lobby' ? '#main-lobby'
+    : name === 'call' ? '#main-call'
+    : name === 'invalid' ? '#main-invalid'
+    : '#main';
+}
+
+function showError(el, msg) {
+  el.textContent = msg;
+  el.hidden = false;
+}
+function hideError(el) {
+  el.hidden = true;
+  el.textContent = '';
+}
+
+function trimName(v) {
+  return (v || '').trim() || 'Guest';
+}
+
+function initialsFor(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  return parts.slice(0, 2).map((w) => w.charAt(0).toUpperCase()).join('');
+}
+
+function participantDisplayName(p) {
+  if (p && p.name) return p.name;
+  return (p && p.identity) || 'Guest';
+}
+
+function hasMediaDevices() {
+  return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+}
+
+function stopStreamTracks(stream) {
+  if (!stream) return;
+  stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* already stopped */ } });
+}
+
+function stopPreview() {
+  stopStreamTracks(state.previewStream);
+  state.previewStream = null;
+  if (els.lobbyPreview) els.lobbyPreview.srcObject = null;
+  if (els.lobbyPreviewWrap) els.lobbyPreviewWrap.classList.remove('has-preview');
+  if (els.lobbyPreviewEmpty) els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
+}
+
+function attachLobbyPreview() {
+  const live = state.previewStream
+    ? state.previewStream.getTracks().filter((t) => t.readyState === 'live')
+    : [];
+  if (live.length === 0) {
+    els.lobbyPreview.srcObject = null;
+    els.lobbyPreviewWrap.classList.remove('has-preview');
+    els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
+    return;
+  }
+  if (live.some((t) => t.kind === 'video')) {
+    els.lobbyPreview.srcObject = state.previewStream;
+    els.lobbyPreviewWrap.classList.add('has-preview');
+    els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
+  } else {
+    // Audio-only preview: no video to show — don’t fake a black preview box;
+    // keep the hint visible with audio-only copy instead.
+    els.lobbyPreview.srcObject = null;
+    els.lobbyPreviewWrap.classList.remove('has-preview');
+    els.lobbyPreviewEmpty.textContent = 'Audio only — your microphone preview is on, but there is no camera preview. Nothing is published until you press “Join call”.';
+  }
+}
+
+async function postToken(payload) {
+  const res = await fetch('/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try { data = await res.json(); } catch { data = null; }
+  return { res, data };
+}
+
+// ---- copy invite (absolute URL; clipboard API with textarea fallback) ----
+async function copyInvite() {
+  if (!state.roomId || !ROOM_ID_RE.test(state.roomId)) return;
+  const url = new URL('/r/' + state.roomId, location.origin).toString();
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(url);
+      announce('Invite link copied.');
+      return;
+    }
+    throw new Error('clipboard unavailable');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+    announce(ok ? 'Invite link copied.' : 'Could not copy automatically — use the link in the address bar to share it.');
+  }
+}
+
+// ---- routing ----
+function roomIdFromPath(pathname) {
+  const m = /^\/r\/([^/]+)\/?$/.exec(pathname);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+}
+
+function enterLobby(roomId) {
+  state.roomId = roomId;
+  els.lobbyRoomCode.textContent = roomId;
+  els.callRoomCode.textContent = roomId;
+  els.callHeadingCode.textContent = roomId;
+  els.lobbyName.value = state.name || '';
+  els.lobbyPin.value = state.pin || '';
+  els.audioOnly.checked = !!state.audioOnly;
+  hideError(els.lobbyMediaError);
+  hideError(els.lobbyJoinError);
+  els.micOnlyRow.hidden = true;
+  // Feature-detect mediaDevices (secure context / HTTPS or localhost).
+  const ok = hasMediaDevices();
+  els.lobbyNoMediaDevices.hidden = ok;
+  els.enableMediaBtn.disabled = !ok;
+  attachLobbyPreview();
+  showView('lobby');
+  els.lobbyHeading.focus({ preventScroll: true });
+}
+
+function enterLanding() {
+  els.createName.value = state.name || '';
+  els.joinName.value = state.name || '';
+  els.createPin.value = '';
+  els.joinPin.value = '';
+  showView('landing');
+  els.landingHeading.focus({ preventScroll: true });
+}
+
+function enterInvalid(message) {
+  els.invalidMessage.textContent = message;
+  showView('invalid');
+  els.invalidHeading.focus({ preventScroll: true });
+}
+
+function route() {
+  const path = location.pathname;
+  if (path === '/' || path === '') {
+    if (state.room) { void leaveCall(false); return; }
+    enterLanding();
+    return;
+  }
+  const roomId = roomIdFromPath(path);
+  if (roomId !== null) {
+    if (!ROOM_ID_RE.test(roomId)) {
+      enterInvalid('Check that you copied the whole LoopCall link, including the 12-character room code at the end.');
+      return;
+    }
+    if (state.room) { void leaveCall(false); }
+    enterLobby(roomId);
+    return;
+  }
+  enterInvalid('We couldn’t find that page. Check the link and try again.');
+}
+
+// ---- landing: create ----
+$('#form-create').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  hideError(els.createError);
+  const name = trimName(els.createName.value);
+  const pin = els.createPin.value.trim();
+  const payload = { name };
+  if (pin) payload.pin = pin;
+  els.createBtn.disabled = true;
+  try {
+    const { res, data } = await postToken(payload);
+    if (!res.ok || !data || !ROOM_ID_RE.test(data.roomId || '')) {
+      showError(els.createError, res.status === 429
+        ? 'Too many attempts, try again later.'
+        : 'Couldn’t create a room just now — try again in a moment.');
+      return;
+    }
+    // Enter the lobby in-page; the token from create is not used — pressing
+    // “Join call” in the lobby requests a fresh join token. Name/PIN stay in
+    // memory only so the lobby is pre-filled.
+    state.name = name;
+    state.pin = pin;
+    state.previewStream = null;
+    state.audioOnly = false;
+    history.pushState({}, '', '/r/' + data.roomId);
+    enterLobby(data.roomId);
+    announce('Room created. You’re in the lobby — enable your camera and mic when ready.');
+  } catch {
+    showError(els.createError, 'Couldn’t reach the server. Check your connection and try again.');
+  } finally {
+    els.createBtn.disabled = false;
+  }
+});
+
+// ---- landing: join by code ----
+function normalizeRoomCode(raw) {
+  let code = (raw || '').trim();
+  const m = /\/r\/([^/?#]+)/.exec(code);
+  if (m) code = m[1];
+  code = code.split(/[/?#\s]/)[0].toLowerCase();
+  return code;
+}
+
+$('#form-join').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  hideError(els.joinError);
+  const code = normalizeRoomCode(els.joinCode.value);
+  if (!ROOM_ID_RE.test(code)) {
+    showError(els.joinError, 'Enter the 12-character room code from your invite link.');
+    els.joinCode.focus();
+    return;
+  }
+  state.name = trimName(els.joinName.value);
+  state.pin = els.joinPin.value;
+  state.audioOnly = false;
+  stopPreview();
+  history.pushState({}, '', '/r/' + code);
+  enterLobby(code);
+  announce('Lobby for room ' + code + '.');
+});
+
+// Keep the two landing name fields in sync (one display name, two forms).
+[els.createName, els.joinName].forEach((input) => {
+  input.addEventListener('input', () => {
+    state.name = input.value;
+    if (els.createName.value !== input.value) els.createName.value = input.value;
+    if (els.joinName.value !== input.value) els.joinName.value = input.value;
+  });
+});
+
+// ---- lobby: enable camera & mic (preview only, nothing published yet) ----
+function handleMediaError(err, audioOnlyWanted) {
+  const name = (err && err.name) || '';
+  let msg;
+  if (name === 'NotAllowedError') {
+    msg = audioOnlyWanted
+      ? 'Microphone access was blocked. Allow microphone access for LoopCall in your browser’s site settings, then try again — or join the call and listen only.'
+      : 'Camera and microphone access was blocked. Allow camera and microphone for LoopCall in your browser’s site settings, then try again — or join with audio only using the button below.';
+    if (!audioOnlyWanted) els.micOnlyRow.hidden = false;
+    state.audioOnly = true;
+    els.audioOnly.checked = true;
+  } else if (name === 'NotFoundError') {
+    msg = 'No camera or microphone was found on this device. You can still join the call without them.';
+  } else if (name === 'NotReadableError') {
+    msg = 'Your camera or microphone is already in use by another app. Close it there, then try again — or join without your camera.';
+  } else if (!hasMediaDevices()) {
+    msg = 'This browser can’t access a camera or microphone here. Open LoopCall over HTTPS or on localhost, then try again.';
+  } else {
+    msg = 'Couldn’t turn on your camera or microphone' + (name ? ' (' + name + ')' : '') + '. You can still join the call.';
+  }
+  showError(els.lobbyMediaError, msg);
+  announce(msg);
+}
+
+async function enableMedia(audioOnlyWanted) {
+  if (!hasMediaDevices()) {
+    handleMediaError(null, audioOnlyWanted);
+    return false;
+  }
+  hideError(els.lobbyMediaError);
+  els.micOnlyRow.hidden = true;
+  stopPreview();
+  const audioConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(
+      audioOnlyWanted ? { video: false, audio: audioConstraints } : { video: true, audio: audioConstraints }
+    );
+    state.previewStream = stream;
+    state.audioOnly = audioOnlyWanted || !stream.getVideoTracks().length;
+    attachLobbyPreview();
+    announce(audioOnlyWanted
+      ? 'Microphone preview on. Nothing is published until you press “Join call”.'
+      : 'Camera and microphone preview on. Nothing is published until you press “Join call”.');
+    return true;
+  } catch (err) {
+    handleMediaError(err, audioOnlyWanted);
+    return false;
+  }
+}
+
+els.enableMediaBtn.addEventListener('click', async () => {
+  els.enableMediaBtn.disabled = true;
+  try { await enableMedia(els.audioOnly.checked); } finally { els.enableMediaBtn.disabled = !hasMediaDevices(); }
+});
+$('#btn-lobby-mic-only').addEventListener('click', async () => {
+  els.audioOnly.checked = true;
+  await enableMedia(true);
+});
+els.audioOnly.addEventListener('change', () => { state.audioOnly = els.audioOnly.checked; });
+
+// ---- call tiles ----
+function makeMicIcon() {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const capsule = document.createElementNS(NS, 'rect');
+  capsule.setAttribute('x', '9'); capsule.setAttribute('y', '3');
+  capsule.setAttribute('width', '6'); capsule.setAttribute('height', '11');
+  capsule.setAttribute('rx', '3'); capsule.setAttribute('fill', 'currentColor');
+  const arc = document.createElementNS(NS, 'path');
+  arc.setAttribute('d', 'M5 11a7 7 0 0 0 14 0');
+  arc.setAttribute('fill', 'none'); arc.setAttribute('stroke', 'currentColor');
+  arc.setAttribute('stroke-width', '2');
+  const stem = document.createElementNS(NS, 'path');
+  stem.setAttribute('d', 'M12 18v3');
+  stem.setAttribute('fill', 'none'); stem.setAttribute('stroke', 'currentColor');
+  stem.setAttribute('stroke-width', '2');
+  const slash = document.createElementNS(NS, 'line');
+  slash.setAttribute('class', 'mic-slash');
+  slash.setAttribute('x1', '4'); slash.setAttribute('y1', '20');
+  slash.setAttribute('x2', '20'); slash.setAttribute('y2', '4');
+  slash.setAttribute('stroke', 'currentColor'); slash.setAttribute('stroke-width', '2.5');
+  svg.appendChild(capsule); svg.appendChild(arc); svg.appendChild(stem); svg.appendChild(slash);
+  return svg;
+}
+
+function audioPublication(participant) {
+  if (!participant || !participant.trackPublications) return null;
+  let found = null;
+  participant.trackPublications.forEach((pub) => {
+    if (pub.kind === Track.Kind.Audio) found = pub;
+  });
+  return found;
+}
+
+function updateMicIndicator(tile, participant) {
+  const pub = audioPublication(participant);
+  const muted = !pub || !pub.track || pub.isMuted;
+  tile.micEl.dataset.muted = String(muted);
+  tile.micEl.setAttribute('aria-label', muted ? 'Microphone muted' : 'Microphone on');
+}
+
+function ensureTile(participant) {
+  const identity = participant.identity;
+  const existing = state.tiles.get(identity);
+  if (existing) return existing;
+
+  const el = document.createElement('div');
+  el.className = 'tile';
+  el.dataset.identity = identity;
+
+  const avatarEl = document.createElement('div');
+  avatarEl.className = 'tile-avatar';
+  const circle = document.createElement('div');
+  circle.className = 'avatar-circle';
+  circle.setAttribute('aria-hidden', 'true');
+  circle.textContent = initialsFor(participantDisplayName(participant));
+  avatarEl.appendChild(circle);
+
+  const label = document.createElement('p');
+  label.className = 'tile-label';
+  const micEl = document.createElement('span');
+  micEl.className = 'mic-indicator';
+  micEl.dataset.muted = 'true';
+  micEl.setAttribute('role', 'img');
+  micEl.setAttribute('aria-label', 'Microphone muted');
+  micEl.appendChild(makeMicIcon());
+  const micText = document.createElement('span');
+  micText.className = 'mic-text';
+  micText.textContent = 'Muted';
+  micEl.appendChild(micText);
+  const nameEl = document.createElement('span');
+  nameEl.className = 'tile-name';
+  nameEl.textContent = participantDisplayName(participant);
+  label.appendChild(micEl);
+  label.appendChild(nameEl);
+
+  el.appendChild(avatarEl);
+  el.appendChild(label);
+
+  const tile = { el, avatarEl, circle, micEl, nameEl, videoEl: null, audioEl: null, participant };
+  state.tiles.set(identity, tile);
+  // Stable join order: append on connect, never re-sort.
+  els.videoGrid.appendChild(el);
+  updateMicIndicator(tile, participant);
+  return tile;
+}
+
+function removeTile(participant) {
+  const tile = state.tiles.get(participant.identity);
+  if (!tile) return;
+  if (tile.videoEl) { tile.videoEl.remove(); tile.videoEl = null; }
+  if (tile.audioEl) { tile.audioEl.remove(); tile.audioEl = null; }
+  tile.el.remove();
+  state.tiles.delete(participant.identity);
+}
+
+function attachTrackToTile(participant, track, publication) {
+  const tile = ensureTile(participant);
+  tile.participant = participant;
+  tile.nameEl.textContent = participantDisplayName(participant);
+  tile.circle.textContent = initialsFor(participantDisplayName(participant));
+  if (track.kind === Track.Kind.Video) {
+    if (tile.videoEl) {
+      try { track.detach(tile.videoEl); } catch { /* noop */ }
+      tile.videoEl.remove();
+      tile.videoEl = null;
+    }
+    const el = track.attach();
+    el.autoplay = true;
+    el.playsInline = true;
+    tile.el.insertBefore(el, tile.avatarEl);
+    tile.videoEl = el;
+    tile.avatarEl.hidden = !!(publication && publication.isMuted);
+  } else if (track.kind === Track.Kind.Audio) {
+    if (tile.audioEl) {
+      try { track.detach(tile.audioEl); } catch { /* noop */ }
+      tile.audioEl.remove();
+      tile.audioEl = null;
+    }
+    const el = track.attach();
+    el.className = 'tile-audio';
+    el.autoplay = true;
+    tile.el.appendChild(el);
+    tile.audioEl = el;
+  }
+  updateMicIndicator(tile, participant);
+}
+
+function detachTrackFromTile(participant, track) {
+  const tile = state.tiles.get(participant.identity);
+  if (!tile) return;
+  if (track.kind === Track.Kind.Video) {
+    if (tile.videoEl) {
+      try { track.detach(tile.videoEl); } catch { /* noop */ }
+      tile.videoEl.remove();
+      tile.videoEl = null;
+    }
+    tile.avatarEl.hidden = false;
+  } else if (track.kind === Track.Kind.Audio) {
+    if (tile.audioEl) {
+      try { track.detach(tile.audioEl); } catch { /* noop */ }
+      tile.audioEl.remove();
+      tile.audioEl = null;
+    }
+  }
+  updateMicIndicator(tile, participant);
+}
+
+// ---- local self-view PiP (mirrored; local element only) ----
+function localMicEnabled() {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp) return false;
+  if (typeof lp.isMicrophoneEnabled === 'function') return lp.isMicrophoneEnabled();
+  const pub = lp.getTrackPublication && lp.getTrackPublication(Track.Source.Microphone);
+  return !!(pub && pub.track && !pub.isMuted);
+}
+function localCameraEnabled() {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp) return false;
+  if (typeof lp.isCameraEnabled === 'function') return lp.isCameraEnabled();
+  const pub = lp.getTrackPublication && lp.getTrackPublication(Track.Source.Camera);
+  return !!(pub && pub.track && !pub.isMuted);
+}
+
+function ensureLocalAvatar() {
+  let circle = els.localAvatar.querySelector('.avatar-circle');
+  if (!circle) {
+    circle = document.createElement('div');
+    circle.className = 'avatar-circle';
+    circle.setAttribute('aria-hidden', 'true');
+    els.localAvatar.appendChild(circle);
+  }
+  circle.textContent = initialsFor(state.name || 'You');
+}
+
+function updateLocalPip() {
+  const lp = state.room && state.room.localParticipant;
+  let cameraTrack = null;
+  let muted = true;
+  if (lp && lp.getTrackPublication) {
+    const pub = lp.getTrackPublication(Track.Source.Camera);
+    if (pub) { cameraTrack = pub.track || null; muted = !!pub.isMuted; }
+  }
+  if (cameraTrack && !muted) {
+    cameraTrack.attach(els.localPreview);
+    els.localPreview.muted = true;
+    els.localPreview.autoplay = true;
+    els.localPreview.playsInline = true;
+    els.localPreview.hidden = false;
+    els.localAvatar.hidden = true;
+  } else {
+    if (cameraTrack) { try { cameraTrack.detach(els.localPreview); } catch { /* noop */ } }
+    els.localPreview.srcObject = null;
+    els.localPreview.hidden = true;
+    ensureLocalAvatar();
+    els.localAvatar.hidden = false;
+  }
+}
+
+// ---- persistent control bar ----
+// aria-pressed="true" means the “off/muting” action is active (mic muted /
+// camera off); the visible + aria-label always name the next action.
+function syncControls() {
+  const micOn = localMicEnabled();
+  els.btnMic.setAttribute('aria-pressed', String(!micOn));
+  els.btnMic.setAttribute('aria-label', micOn ? 'Mute microphone' : 'Unmute microphone');
+  els.btnMic.querySelector('.control-text').textContent = micOn ? 'Mute mic' : 'Unmute mic';
+
+  const camOn = localCameraEnabled();
+  els.btnCamera.setAttribute('aria-pressed', String(!camOn));
+  els.btnCamera.setAttribute('aria-label', camOn ? 'Turn camera off' : 'Turn camera on');
+  els.btnCamera.querySelector('.control-text').textContent = camOn ? 'Camera off' : 'Camera on';
+}
+
+els.btnMic.addEventListener('click', async () => {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || state.leaving) return;
+  const next = !localMicEnabled();
+  try {
+    await lp.setMicrophoneEnabled(next);
+    syncControls();
+    announce(next ? 'Microphone on.' : 'Microphone muted.');
+  } catch {
+    announce('Couldn’t change your microphone. Please try again.');
+  }
+});
+
+els.btnCamera.addEventListener('click', async () => {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || state.leaving) return;
+  const next = !localCameraEnabled();
+  try {
+    await lp.setCameraEnabled(next);
+    syncControls();
+    updateLocalPip();
+    announce(next ? 'Camera on.' : 'Camera off.');
+  } catch {
+    announce('Couldn’t change your camera. Please try again.');
+  }
+});
+
+els.btnLeave.addEventListener('click', () => { void leaveCall(true); });
+
+// ---- connection status ----
+function setConnStatus(text, kind) {
+  els.connStatusText.textContent = text;
+  els.connDot.className = 'conn-dot' + (kind ? ' ' + kind : '');
+}
+
+// ---- join call ----
+async function publishLocalTracks(room) {
+  const lp = room.localParticipant;
+  const livePreviewTracks = state.previewStream
+    ? state.previewStream.getTracks().filter((t) => t.readyState === 'live')
+    : [];
+  if (livePreviewTracks.length > 0) {
+    for (const track of livePreviewTracks) {
+      try {
+        if (track.kind === 'video') {
+          if (state.audioOnly) {
+            // Don’t leave the camera running when joining audio-only.
+            try { track.stop(); } catch { /* already stopped */ }
+            continue;
+          }
+          await lp.publishTrack(track, { source: Track.Source.Camera });
+        } else if (track.kind === 'audio') {
+          await lp.publishTrack(track, { source: Track.Source.Microphone });
+        }
+      } catch (err) {
+        // Stop the failed preview track before the fallbacks below acquire a
+        // competing fresh track for the same device.
+        try { track.stop(); } catch { /* already stopped */ }
+        console.warn('LoopCall: publishing preview track failed', err && err.name);
+      }
+    }
+    // Fill any requested device the preview didn’t publish (e.g. publish failed).
+    if (!localMicEnabled()) {
+      try { await lp.setMicrophoneEnabled(true); } catch { /* join listen-only */ }
+    }
+    if (!state.audioOnly && !localCameraEnabled()) {
+      try { await lp.setCameraEnabled(true); } catch { /* degrade to audio-only */ }
+    }
+  } else if (state.audioOnly) {
+    try { await lp.setMicrophoneEnabled(true); } catch { /* join listen-only */ }
+  } else {
+    try { await lp.setCameraEnabled(true); } catch { /* degrade to audio-only */ }
+    try { await lp.setMicrophoneEnabled(true); } catch { /* join listen-only */ }
+  }
+}
+
+async function connectToRoom(url, token) {
+  showView('call');
+  els.callHeading.focus({ preventScroll: true });
+  els.callBanner.hidden = true;
+  setConnStatus('Connecting…', '');
+  syncControls();
+  updateLocalPip();
+
+  const room = new Room({ adaptiveStream: true, dynacast: true });
+  state.room = room;
+
+  room.on(RoomEvent.ParticipantConnected, (p) => {
+    ensureTile(p);
+    announce(participantDisplayName(p) + ' joined the call.');
+  });
+  room.on(RoomEvent.ParticipantDisconnected, (p) => {
+    const name = participantDisplayName(p);
+    removeTile(p);
+    announce(name + ' left the call.');
+  });
+  room.on(RoomEvent.TrackSubscribed, (track, pub, p) => {
+    if (p === room.localParticipant) return;
+    attachTrackToTile(p, track, pub);
+  });
+  room.on(RoomEvent.TrackUnsubscribed, (track, pub, p) => {
+    if (p === room.localParticipant) return;
+    detachTrackFromTile(p, track);
+  });
+  room.on(RoomEvent.TrackMuted, (pub, p) => {
+    if (p === room.localParticipant) { updateLocalPip(); syncControls(); return; }
+    const tile = ensureTile(p);
+    if (pub.kind === Track.Kind.Video) tile.avatarEl.hidden = false;
+    updateMicIndicator(tile, p);
+  });
+  room.on(RoomEvent.TrackUnmuted, (pub, p) => {
+    if (p === room.localParticipant) { updateLocalPip(); syncControls(); return; }
+    const tile = ensureTile(p);
+    if (pub.kind === Track.Kind.Video && tile.videoEl) tile.avatarEl.hidden = true;
+    updateMicIndicator(tile, p);
+  });
+  room.on(RoomEvent.LocalTrackPublished, () => { updateLocalPip(); syncControls(); });
+  room.on(RoomEvent.LocalTrackUnpublished, () => { updateLocalPip(); syncControls(); });
+  room.on(RoomEvent.ConnectionStateChanged, (cs) => {
+    const s = String(cs).toLowerCase();
+    if (state.leaving || state.room !== room) return;
+    // Check exact states first: 'disconnected'.includes('connected') is true,
+    // so the disconnected check must come before any 'connected' substring test.
+    if (s === 'disconnected') { setConnStatus('Disconnected', 'disconnected'); els.callBanner.hidden = false; }
+    else if (s === 'connected') { setConnStatus('Connected', 'connected'); els.callBanner.hidden = true; }
+    else if (s.includes('reconnect')) { setConnStatus('Reconnecting…', ''); }
+    else if (s.includes('connecting')) { setConnStatus('Connecting…', ''); }
+  });
+  room.on(RoomEvent.Disconnected, () => {
+    if (state.leaving || state.room !== room) return;
+    setConnStatus('Disconnected', 'disconnected');
+    // Keep tiles on screen (don’t blank the grid); reload rejoins with fresh token.
+    els.callBanner.hidden = false;
+    announce('Disconnected. Reload the page to rejoin.');
+  });
+
+  await room.connect(url, token);
+  if (state.room !== room) return; // navigated away mid-connect
+  // Preview is now owned by the call PiP; release the lobby element.
+  els.lobbyPreview.srcObject = null;
+
+  await publishLocalTracks(room);
+  if (state.room !== room) return;
+
+  // Reconcile participants/tracks that arrived during connect (idempotent).
+  room.remoteParticipants.forEach((p) => {
+    const tile = ensureTile(p);
+    p.trackPublications.forEach((pub) => {
+      if (pub.track && pub.isSubscribed) attachTrackToTile(p, pub.track, pub);
+    });
+    updateMicIndicator(tile, p);
+  });
+
+  setConnStatus('Connected', 'connected');
+  syncControls();
+  updateLocalPip();
+  announce('Joined the call.');
+}
+
+$('#form-lobby').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (state.joining || state.room) return;
+  hideError(els.lobbyJoinError);
+  const name = trimName(els.lobbyName.value);
+  const pin = els.lobbyPin.value.trim();
+  state.name = name;
+  state.pin = pin;
+  state.audioOnly = els.audioOnly.checked;
+  if (!ROOM_ID_RE.test(state.roomId)) {
+    showError(els.lobbyJoinError, 'Room not found or PIN wrong — check the link/code and try again.');
+    return;
+  }
+  state.joining = true;
+  els.btnJoinCallText('Joining…');
+  try {
+    const payload = { roomId: state.roomId, name };
+    if (pin) payload.pin = pin;
+    let result;
+    try {
+      result = await postToken(payload);
+    } catch {
+      showError(els.lobbyJoinError, 'Couldn’t join the call just now. Check your connection and try again.');
+      return;
+    }
+    const { res, data } = result;
+    if (res.status === 403) {
+      showError(els.lobbyJoinError, 'Room not found or PIN wrong — check the link/code and try again.');
+      return;
+    }
+    if (res.status === 429) {
+      showError(els.lobbyJoinError, 'Too many attempts, try again later.');
+      return;
+    }
+    if (!res.ok || !data || typeof data.url !== 'string' || typeof data.token !== 'string') {
+      showError(els.lobbyJoinError, 'Couldn’t join the call just now. Check your connection and try again.');
+      return;
+    }
+    try {
+      await connectToRoom(data.url, data.token);
+    } catch (err) {
+      console.warn('LoopCall: connect failed', err && err.name);
+      // Tear down any half-connected room so it can’t keep publishing or
+      // leave ghost tiles behind for the next join attempt.
+      const failedRoom = state.room;
+      state.room = null;
+      if (failedRoom) {
+        try { await failedRoom.disconnect(); } catch { /* already disconnected */ }
+      }
+      state.tiles.clear();
+      els.videoGrid.replaceChildren();
+      els.callBanner.hidden = true;
+      showView('lobby');
+      els.lobbyHeading.focus({ preventScroll: true });
+      attachLobbyPreview();
+      showError(els.lobbyJoinError, 'Couldn’t connect to the call. Check your connection and try again.');
+    }
+  } finally {
+    state.joining = false;
+    els.btnJoinCallText('Join call');
+  }
+});
+
+// Helper kept tiny so the submit handler stays readable.
+els.btnJoinCallText = (text) => {
+  const btn = $('#btn-join-call');
+  btn.textContent = text;
+  btn.disabled = text !== 'Join call';
+};
+
+// ---- leave ----
+async function leaveCall(navigateHome) {
+  if (state.leaving) return;
+  state.leaving = true;
+  const room = state.room;
+  // Stop local media tracks, then disconnect.
+  try {
+    const lp = room && room.localParticipant;
+    if (lp && lp.getTrackPublications) {
+      lp.getTrackPublications().forEach((pub) => {
+        const mt = pub.track && pub.track.mediaStreamTrack;
+        if (mt) { try { mt.stop(); } catch { /* noop */ } }
+      });
+    }
+  } catch { /* noop */ }
+  stopPreview();
+  if (room) {
+    try { await room.disconnect(); } catch { /* already disconnected */ }
+  }
+  state.room = null;
+  state.tiles.clear();
+  els.videoGrid.replaceChildren();
+  els.callBanner.hidden = true;
+  els.localPreview.srcObject = null;
+  els.localPreview.hidden = false;
+  els.localAvatar.hidden = true;
+  state.pin = '';
+  state.joining = false;
+  state.leaving = false;
+  if (navigateHome) {
+    history.pushState({}, '', '/');
+    enterLanding();
+    announce('You left the call.');
+  } else {
+    route();
+  }
+}
+
+// Stop local/preview tracks on unload. No room.disconnect() here: a
+// beforeunload handler can’t await one, and LiveKit disconnects on page
+// leave via its own pagehide/beforeunload listeners.
+window.addEventListener('beforeunload', () => {
+  const lp = state.room && state.room.localParticipant;
+  if (lp && lp.getTrackPublications) {
+    lp.getTrackPublications().forEach((pub) => {
+      const mt = pub.track && pub.track.mediaStreamTrack;
+      if (mt) { try { mt.stop(); } catch { /* noop */ } }
+    });
+  }
+  stopStreamTracks(state.previewStream);
+});
+
+// Copy-invite buttons (lobby + call header).
+document.querySelectorAll('[data-copy-invite]').forEach((btn) => {
+  btn.addEventListener('click', () => { void copyInvite(); });
+});
+
+// SPA navigation.
+window.addEventListener('popstate', route);
+
+// Headings receive focus on view change (programmatic route changes).
+[els.landingHeading, els.invalidHeading, els.lobbyHeading, els.callHeading].forEach((h) => h.setAttribute('tabindex', '-1'));
+
+route();
