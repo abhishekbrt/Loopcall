@@ -1,10 +1,19 @@
-// LoopCall Stage-2 integration gate: two real browser clients, one room.
+// LoopCall Stage-2 + Stage-3 integration gate: two real browser clients.
 //
 //   Alice creates a room from the landing page, enables camera/mic in the
 //   lobby and joins. Bob opens the invite URL, does the same. Each side
 //   must see the other's video, Alice's mute must show on Bob's tile, and
 //   Alice leaving must remove her tile on Bob's side (and return Alice to
 //   the landing view).
+//
+//   Stage-3 checks run after the Stage-2 remote-video checks and BEFORE
+//   mute/leave (leave is last -- it changes call state): avatar hidden while
+//   remote video renders, chat (incl. XSS-literal payload + unread badge),
+//   reaction float, hand raise/lower, screen share, and stats panel.
+//   Screen capture itself is STUBBED (see the share check): headless Chrome
+//   cannot drive the real getDisplayMedia picker, so Alice's context gets an
+//   addInitScript that returns canvas.captureStream(10). The Share UI,
+//   publish path, remote tile and stop path are all real app/LiveKit code.
 //
 // The harness owns both servers it starts (LiveKit dev binary + the app on
 // PORT=3001) and kills them by tracked PID only -- never a broad pkill.
@@ -44,10 +53,11 @@ const APP_PORT = 3001;
 const LIVEKIT_PORTS_TCP = [7880, 7881];
 const CHROME = '/opt/devbox-tools/remote-browser/current/chrome-linux64/chrome';
 const SPIKE_LIVEKIT = '/tmp/loopcall-spike/tools/livekit-server';
-const SHOTS_DIR = '/tmp/loopcall-qa-shots';
-const WATCHDOG_MS = 120_000;
+const SHOTS_DIR = '/tmp/loopcall-s3qa-shots';
+const WATCHDOG_MS = 180_000;
 
 const results = [];
+const dialogs = [];
 const consoleErrors = { alice: [], bob: [], app: [], livekit: [] };
 const serverLogTail = { app: [], livekit: [] }; // buffered, dumped only on failure (LiveKit --dev is extremely chatty)
 const children = {}; // label -> ChildProcess (tracked PID only)
@@ -132,8 +142,8 @@ async function cleanup() {
 
 // Watchdog: if anything hangs, tear down only our tracked processes.
 const watchdog = setTimeout(async () => {
-  console.log('FAIL watchdog -- exceeded 120s, tearing down tracked processes');
-  results.push({ name: 'watchdog-120s', pass: false, detail: 'overall harness timeout' });
+  console.log(`FAIL watchdog -- exceeded ${WATCHDOG_MS / 1000}s, tearing down tracked processes`);
+  results.push({ name: 'watchdog-180s', pass: false, detail: 'overall harness timeout' });
   await cleanup();
   printSummaryAndExit(2);
 }, WATCHDOG_MS);
@@ -165,6 +175,10 @@ function printSummaryAndExit(code) {
 }
 
 function attachPageLogging(page, who) {
+  page.on('dialog', async (dialog) => {
+    dialogs.push(`${who}: ${dialog.type()} ${dialog.message()}`);
+    try { await dialog.dismiss(); } catch { /* noop */ }
+  });
   page.on('console', (msg) => {
     if (msg.type() === 'error') consoleErrors[who].push(`console.error: ${msg.text()}`);
   });
@@ -189,6 +203,8 @@ const REMOTE_PROBE = (remoteName) => {
   if (!tile) return { present: false, tileCount: tiles.length };
   const video = tile.querySelector('video');
   const mic = tile.querySelector('.mic-indicator');
+  const avatar = tile.querySelector('.tile-avatar');
+  const hand = tile.querySelector('.hand-badge');
   let frames = null;
   try { frames = video?.getVideoPlaybackQuality?.().totalVideoFrames ?? null; } catch { frames = null; }
   return {
@@ -202,6 +218,12 @@ const REMOTE_PROBE = (remoteName) => {
     trackReady: video?.srcObject?.getVideoTracks?.()[0]?.readyState ?? null,
     micMuted: mic?.dataset?.muted ?? null,
     micLabel: mic?.getAttribute('aria-label') ?? null,
+    avatarHidden: avatar ? avatar.hidden : null,
+    avatarDisplay: avatar ? getComputedStyle(avatar).display : null,
+    handBadgeHidden: hand ? hand.hidden : null,
+    handBadgeDisplay: hand ? getComputedStyle(hand).display : null,
+    handBadgeText: hand?.textContent ?? null,
+    reactionFloats: [...tile.querySelectorAll('.reaction-float')].map((e) => e.textContent),
   };
 };
 
@@ -220,6 +242,52 @@ const SELF_PROBE = () => {
     self: pick(v),
     preview: pick(preview),
     micPressed: document.querySelector('#btn-mic')?.getAttribute('aria-pressed') ?? null,
+  };
+};
+
+const CHAT_PROBE = () => {
+  const panel = document.querySelector('#chat-panel');
+  const unread = document.querySelector('#chat-unread');
+  return {
+    panelHidden: panel?.hidden ?? null,
+    panelVisible: !!(panel && !panel.hidden),
+    unreadHidden: unread?.hidden ?? null,
+    unreadText: unread?.textContent ?? null,
+    unreadCount: parseInt(unread?.textContent || '0', 10) || 0,
+    scriptElementsInChat: document.querySelectorAll('#chat-messages script').length,
+    messages: [...document.querySelectorAll('#chat-messages .chat-msg')].map((m) => ({
+      sender: m.querySelector('.chat-sender')?.textContent ?? null,
+      text: m.querySelector('.chat-text')?.textContent ?? null,
+      own: m.classList.contains('own'),
+    })),
+  };
+};
+
+const SHARE_PROBE = (remoteName) => {
+  const tiles = [...document.querySelectorAll('#video-grid .tile.share-tile')];
+  const tile = tiles.find((t) => (t.querySelector('.tile-name')?.textContent || '').includes(remoteName)) || tiles[0] || null;
+  const v = tile?.querySelector('video');
+  return {
+    count: tiles.length,
+    present: !!tile,
+    name: tile?.querySelector('.tile-name')?.textContent ?? null,
+    readyState: v?.readyState ?? -1,
+    videoWidth: v?.videoWidth ?? 0,
+    videoHeight: v?.videoHeight ?? 0,
+    hasSrcObject: !!v?.srcObject,
+    liveVideoTracks: v?.srcObject?.getVideoTracks?.().filter((t) => t.readyState === 'live').length ?? 0,
+    tileClass: tile?.className ?? null,
+  };
+};
+
+const SHARE_PILL_PROBE = () => {
+  const pill = document.querySelector('#share-pill');
+  const btn = document.querySelector('#btn-share');
+  return {
+    pillHidden: pill?.hidden ?? null,
+    pillVisible: !!(pill && !pill.hidden),
+    btnText: btn?.querySelector('.control-text')?.textContent ?? null,
+    btnPressed: btn?.getAttribute('aria-pressed') ?? null,
   };
 };
 
@@ -306,6 +374,39 @@ try {
   // ---- Alice: landing -> create room -> lobby -> enable -> join ----
   const alice = await newClient('alice');
   alicePage = alice.page;
+  // Screen capture STUBBED for Alice only: headless Chrome cannot drive the
+  // real getDisplayMedia picker. The stub returns canvas.captureStream(10);
+  // the Share-button UI, LiveKit publish, Bob's share tile and the stop path
+  // are the real app code. Installed before Alice's first navigation.
+  await alice.ctx.addInitScript(() => {
+    window.__loopcall_s3_screen_stub = true;
+    const stub = async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      const g = canvas.getContext('2d');
+      let frame = 0;
+      const paint = () => {
+        frame += 1;
+        g.fillStyle = frame % 2 ? '#2255cc' : '#228855';
+        g.fillRect(0, 0, 640, 480);
+        g.fillStyle = '#ffffff';
+        g.font = '28px sans-serif';
+        g.fillText('STUB SCREEN ' + frame, 24, 48);
+      };
+      paint();
+      const timer = setInterval(paint, 100);
+      const stream = canvas.captureStream(10);
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        track.addEventListener('ended', () => clearInterval(timer), { once: true });
+        try { track.contentHint = 'detail'; } catch { /* unsupported */ }
+      }
+      return stream;
+    };
+    try { navigator.mediaDevices.getDisplayMedia = stub; }
+    catch { Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, writable: true, value: stub }); }
+  });
 
   await alicePage.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
   await alicePage.locator('#view-landing').waitFor({ state: 'visible' });
@@ -435,6 +536,212 @@ try {
       + `proxy evidence over 1s -- Alice receives Bob: +${dBob.frames} frames, +${dBob.time}s playback; Bob receives Alice: +${dAlice.frames} frames, +${dAlice.time}s playback (bytesReceived>0 implied by decoded frames)`);
   } else {
     check('remote-track-stats-live-frames', false, 'skipped: a remote video never became live, so no decoded-frame evidence exists');
+  }
+
+  // ---- Stage-3: avatar hidden while remote video live ----
+  try {
+    const avatarWait = await waitFor('avatar-hidden-live-video', async () => {
+      const a = await alicePage.evaluate(REMOTE_PROBE, 'Bob').catch(() => null);
+      const b = await bobPage.evaluate(REMOTE_PROBE, 'Alice').catch(() => null);
+      const ok = (p) => p?.present && p.readyState >= 2 && p.videoWidth > 0 && (p.avatarHidden === true || p.avatarDisplay === 'none');
+      return ok(a) && ok(b) ? { a, b } : null;
+    }, 5_000, 200);
+    if (avatarWait.ok) {
+      const { a, b } = avatarWait.value;
+      check('stage3-avatar-hidden-when-video-live', true,
+        `Alice sees Bob: readyState=${a.readyState} ${a.videoWidth}x${a.videoHeight} avatarHidden=${a.avatarHidden} display=${a.avatarDisplay}; Bob sees Alice: readyState=${b.readyState} ${b.videoWidth}x${b.videoHeight} avatarHidden=${b.avatarHidden} display=${b.avatarDisplay} (observed in ${avatarWait.ms}ms)`);
+    } else {
+      const a = await alicePage.evaluate(REMOTE_PROBE, 'Bob').catch(() => null);
+      const b = await bobPage.evaluate(REMOTE_PROBE, 'Alice').catch(() => null);
+      check('stage3-avatar-hidden-when-video-live', false,
+        `Alice/Bob probes: ${JSON.stringify({ a: a && { readyState: a.readyState, videoWidth: a.videoWidth, avatarHidden: a.avatarHidden, avatarDisplay: a.avatarDisplay }, b: b && { readyState: b.readyState, videoWidth: b.videoWidth, avatarHidden: b.avatarHidden, avatarDisplay: b.avatarDisplay } })}`);
+    }
+  } catch (err) {
+    check('stage3-avatar-hidden-when-video-live', false, `exception: ${err.message}`);
+  }
+
+  // ---- Stage-3: chat, XSS-literal payload, unread badge, reply ----
+  {
+    let chat1Done = false;
+    let chat2Done = false;
+    try {
+      const payload = 'hello from bob <script>alert(1)</script>';
+      const dialogsBefore = dialogs.length;
+      const aliceBefore = await alicePage.evaluate(CHAT_PROBE);
+      await bobPage.click('#btn-chat');
+      const bobPanel = await waitFor('bob-chat-open', async () => {
+        const p = await bobPage.evaluate(CHAT_PROBE).catch(() => null);
+        return p?.panelVisible ? p : null;
+      }, 5_000, 200);
+      await bobPage.fill('#chat-input', payload);
+      const bobSendAt = performance.now();
+      await bobPage.click('#btn-send-chat');
+      const unreadWait = await waitFor('alice-chat-unread', async () => {
+        const p = await alicePage.evaluate(CHAT_PROBE).catch(() => null);
+        return p && p.panelHidden === true && p.unreadHidden === false && p.unreadCount >= 1 ? p : null;
+      }, 5_000, 200);
+      const unreadMs = Math.round(performance.now() - bobSendAt);
+      // Open Alice's chat (this clears the badge by design) and read the message.
+      const alicePanelNow = await alicePage.evaluate(CHAT_PROBE).catch(() => null);
+      if (!alicePanelNow?.panelVisible) await alicePage.click('#btn-chat');
+      const aliceMsgWait = await waitFor('alice-chat-msg', async () => {
+        const p = await alicePage.evaluate(CHAT_PROBE).catch(() => null);
+        const m = p?.messages.find((x) => x.text === payload);
+        return m ? { p, m } : null;
+      }, 5_000, 200);
+      const aliceFinal = await alicePage.evaluate(CHAT_PROBE).catch(() => null);
+      const msg = aliceMsgWait.value?.m || aliceFinal?.messages.find((x) => x.text === payload) || null;
+      const newDialogs = dialogs.slice(dialogsBefore);
+      chat1Done = true;
+      check('stage3-chat-bob-to-alice-xss-safe-unread',
+        !!bobPanel.ok && unreadWait.ok && !!msg && msg.sender === 'Bob' && aliceBefore.panelHidden === true
+          && (aliceFinal?.scriptElementsInChat ?? -1) === 0 && newDialogs.length === 0,
+        `Bob panel open=${bobPanel.ok}; Alice closed before=${aliceBefore.panelHidden === true}; unread badge>=1 while closed=${unreadWait.ok} (badge=${unreadWait.value?.unreadText ?? '?'}, after ${unreadMs}ms from Bob send); sender=${msg?.sender ?? '(none)'}; rendered text=${JSON.stringify(msg?.text ?? null)} (exact payload match=${msg?.text === payload}); script elements in #chat-messages=${aliceFinal?.scriptElementsInChat ?? '?'}; dialogs=${newDialogs.length ? newDialogs.join(' | ') : 'none'}`);
+      try { await alicePage.screenshot({ path: path.join(SHOTS_DIR, 'alice-chat-open.png') }); } catch { /* noop */ }
+      try { await bobPage.screenshot({ path: path.join(SHOTS_DIR, 'bob-chat-open.png') }); } catch { /* noop */ }
+
+      await alicePage.fill('#chat-input', 'hi bob');
+      await alicePage.click('#btn-send-chat');
+      const bobRecvWait = await waitFor('bob-chat-reply', async () => {
+        const p = await bobPage.evaluate(CHAT_PROBE).catch(() => null);
+        const m = p?.messages.find((x) => x.text === 'hi bob');
+        return m ? { p, m } : null;
+      }, 5_000, 200);
+      chat2Done = true;
+      check('stage3-chat-alice-reply-to-bob', bobRecvWait.ok && bobRecvWait.value?.m?.sender === 'Alice',
+        `Bob received Alice reply=${bobRecvWait.ok} sender=${bobRecvWait.value?.m?.sender ?? '(none)'} text=${JSON.stringify(bobRecvWait.value?.m?.text ?? null)} in ${bobRecvWait.ms}ms`);
+    } catch (err) {
+      if (!chat1Done) check('stage3-chat-bob-to-alice-xss-safe-unread', false, `exception: ${err.message}`);
+      if (!chat2Done) check('stage3-chat-alice-reply-to-bob', false, `exception: ${err.message}`);
+    }
+  }
+
+  // ---- Stage-3: reaction float on Bob's Alice tile ----
+  try {
+    await alicePage.click('#btn-react');
+    await alicePage.locator('#reaction-popover').waitFor({ state: 'visible', timeout: 5_000 });
+    const reactAt = performance.now();
+    await alicePage.locator('.reaction-btn[data-emoji="👍"]').click();
+    const reactWait = await waitFor('bob-reaction-float', async () => {
+      const p = await bobPage.evaluate(REMOTE_PROBE, 'Alice').catch(() => null);
+      return p?.present && p.reactionFloats?.includes('👍') ? p : null;
+    }, 5_000, 100);
+    if (reactWait.ok) {
+      try { await bobPage.screenshot({ path: path.join(SHOTS_DIR, 'bob-reaction-on-alice-tile.png') }); } catch { /* noop */ }
+    }
+    check('stage3-reaction-thumbsup-on-bob-alice-tile', reactWait.ok,
+      reactWait.ok
+        ? `👍 visible in Bob's Alice tile .reaction-float=${JSON.stringify(reactWait.value.reactionFloats)} within ${Math.round(performance.now() - reactAt)}ms of Alice popover click (float lasts ~2.6s in app.js; poll 100ms)`
+        : `no 👍 .reaction-float on Bob's Alice tile within 5s; last probe=${JSON.stringify(await bobPage.evaluate(REMOTE_PROBE, 'Alice').catch(() => null))}`);
+  } catch (err) {
+    check('stage3-reaction-thumbsup-on-bob-alice-tile', false, `exception: ${err.message}`);
+  }
+
+  // ---- Stage-3: hand raise / lower reflected on Alice's Bob tile ----
+  {
+    let handRaiseDone = false;
+    let handLowerDone = false;
+    try {
+      await bobPage.click('#btn-hand');
+      const raiseWait = await waitFor('alice-hand-badge-show', async () => {
+        const p = await alicePage.evaluate(REMOTE_PROBE, 'Bob').catch(() => null);
+        return p?.present && p.handBadgeHidden === false && p.handBadgeDisplay !== 'none' ? p : null;
+      }, 5_000, 200);
+      handRaiseDone = true;
+      check('stage3-hand-raise-visible-on-alice', raiseWait.ok,
+        raiseWait.ok
+          ? `Alice's Bob tile .hand-badge visible (hidden=${raiseWait.value.handBadgeHidden} display=${raiseWait.value.handBadgeDisplay} text=${JSON.stringify(raiseWait.value.handBadgeText)}) in ${raiseWait.ms}ms`
+          : `hand badge never visible on Alice's Bob tile within 5s; probe=${JSON.stringify(await alicePage.evaluate(REMOTE_PROBE, 'Bob').catch(() => null))}`);
+      if (raiseWait.ok) {
+        try { await alicePage.screenshot({ path: path.join(SHOTS_DIR, 'alice-hand-badge-on-bob-tile.png') }); } catch { /* noop */ }
+      }
+      await bobPage.click('#btn-hand');
+      const lowerWait = await waitFor('alice-hand-badge-hide', async () => {
+        const p = await alicePage.evaluate(REMOTE_PROBE, 'Bob').catch(() => null);
+        return p?.present && (p.handBadgeHidden === true || p.handBadgeDisplay === 'none') ? p : null;
+      }, 5_000, 200);
+      handLowerDone = true;
+      check('stage3-hand-lower-clears-on-alice', lowerWait.ok,
+        lowerWait.ok
+          ? `badge gone after Bob lowered (hidden=${lowerWait.value.handBadgeHidden} display=${lowerWait.value.handBadgeDisplay}) in ${lowerWait.ms}ms`
+          : `hand badge still visible after Bob lowered; probe=${JSON.stringify(await alicePage.evaluate(REMOTE_PROBE, 'Bob').catch(() => null))}`);
+    } catch (err) {
+      if (!handRaiseDone) check('stage3-hand-raise-visible-on-alice', false, `exception: ${err.message}`);
+      if (!handLowerDone) check('stage3-hand-lower-clears-on-alice', false, `exception: ${err.message}`);
+    }
+  }
+
+  // ---- Stage-3: screen share (capture STUBBED, UI/publish/stop real) ----
+  {
+    let shareStartDone = false;
+    let shareStopDone = false;
+    try {
+      const stubInstalled = await alicePage.evaluate(() => window.__loopcall_s3_screen_stub === true).catch(() => false);
+      const shareAt = performance.now();
+      await alicePage.click('#btn-share');
+      const bobShareWait = await waitFor('bob-share-tile', async () => {
+        const p = await bobPage.evaluate(SHARE_PROBE, 'Alice').catch(() => null);
+        return p?.present && p.readyState >= 2 && p.videoWidth > 0 ? p : null;
+      }, 10_000, 200);
+      const pillWait = await waitFor('alice-share-pill', async () => {
+        const p = await alicePage.evaluate(SHARE_PILL_PROBE).catch(() => null);
+        return p?.pillVisible ? p : null;
+      }, 5_000, 200);
+      const shareMs = Math.round(performance.now() - shareAt);
+      shareStartDone = true;
+      check('stage3-screen-share-alice-to-bob (screen capture STUBBED, UI/publish path real)',
+        bobShareWait.ok && pillWait.ok && stubInstalled === true,
+        `screen capture STUBBED via canvas.captureStream(10) addInitScript (stubInstalled=${stubInstalled}); UI/publish path real. Bob .tile.share-tile=${bobShareWait.ok} (${bobShareWait.value?.videoWidth ?? '?'}x${bobShareWait.value?.videoHeight ?? '?'} readyState=${bobShareWait.value?.readyState ?? '?'} srcObject=${bobShareWait.value?.hasSrcObject ?? '?'} liveVideoTracks=${bobShareWait.value?.liveVideoTracks ?? '?'} class=${bobShareWait.value?.tileClass ?? '?'} name=${bobShareWait.value?.name ?? '?'}); Alice #share-pill visible=${pillWait.ok} btnText=${pillWait.value?.btnText ?? '?'} pressed=${pillWait.value?.btnPressed ?? '?'}; in ${shareMs}ms`);
+      try { await bobPage.screenshot({ path: path.join(SHOTS_DIR, 'bob-screen-share-tile.png') }); } catch { /* noop */ }
+      try { await alicePage.screenshot({ path: path.join(SHOTS_DIR, 'alice-sharing-pill.png') }); } catch { /* noop */ }
+
+      const stopBtn = alicePage.locator('#btn-stop-share');
+      if (await stopBtn.isVisible().catch(() => false)) await stopBtn.click();
+      else await alicePage.click('#btn-share');
+      const stopWait = await waitFor('bob-share-tile-removed', async () => {
+        const p = await bobPage.evaluate(SHARE_PROBE, 'Alice').catch(() => null);
+        return p && !p.present && p.count === 0 ? p : null;
+      }, 10_000, 200);
+      shareStopDone = true;
+      check('stage3-screen-share-stop-removes-bob-tile', stopWait.ok,
+        stopWait.ok
+          ? `Bob .tile.share-tile removed after Alice stopped sharing via pill/button in ${stopWait.ms}ms (count=${stopWait.value.count})`
+          : `share tile still present on Bob; probe=${JSON.stringify(await bobPage.evaluate(SHARE_PROBE, 'Alice').catch(() => null))}`);
+    } catch (err) {
+      if (!shareStartDone) check('stage3-screen-share-alice-to-bob (screen capture STUBBED, UI/publish path real)', false, `screen capture STUBBED, UI/publish path real; exception: ${err.message}`);
+      if (!shareStopDone) check('stage3-screen-share-stop-removes-bob-tile', false, `exception: ${err.message}`);
+    }
+  }
+
+  // ---- Stage-3: stats panel remote resolution + fps, then close ----
+  try {
+    await alicePage.click('#btn-stats');
+    const statsWait = await waitFor('alice-stats-remote-row', async () => {
+      const data = await alicePage.evaluate(() => ({
+        panelVisible: (() => { const el = document.querySelector('#stats-panel'); return !!(el && !el.hidden); })(),
+        rows: [...document.querySelectorAll('#stats-list .stats-row')].map((r) => r.textContent),
+      })).catch(() => null);
+      const remoteRow = data?.rows.find((t) => t.includes('Bob') && !t.includes('(you)'));
+      return data?.panelVisible && remoteRow && /(\d{2,4})×(\d{2,4})/.test(remoteRow) && /(\d+)\s*fps/.test(remoteRow) ? { rows: data.rows, remoteRow } : null;
+    }, 5_000, 250);
+    if (statsWait.ok) {
+      try { await alicePage.screenshot({ path: path.join(SHOTS_DIR, 'alice-stats-panel.png') }); } catch { /* noop */ }
+    }
+    let panelClosed = false;
+    try {
+      await alicePage.click('#btn-close-stats', { timeout: 3_000 });
+      const closeWait = await waitFor('stats-panel-closed', async () => {
+        const hidden = await alicePage.evaluate(() => document.querySelector('#stats-panel')?.hidden ?? null).catch(() => null);
+        return hidden === true ? true : null;
+      }, 3_000, 200);
+      panelClosed = closeWait.ok;
+    } catch { /* panelClosed stays false */ }
+    check('stage3-stats-remote-resolution-fps', statsWait.ok && panelClosed,
+      statsWait.ok
+        ? `remote row=${JSON.stringify(statsWait.value.remoteRow)} (resolution+fps matched) observed in ${statsWait.ms}ms; all rows=${JSON.stringify(statsWait.value.rows)}; panel closed after=${panelClosed}`
+        : `no Bob remote row with resolution+fps within 5s; panelClosed=${panelClosed}`);
+  } catch (err) {
+    check('stage3-stats-remote-resolution-fps', false, `exception: ${err.message}`);
   }
 
   // ---- Alice mutes -> Bob's Alice tile must show muted within 5s ----
