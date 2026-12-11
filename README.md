@@ -51,6 +51,11 @@ npm install
 ./scripts/setup-livekit.sh   # pinned livekit-server 1.14.0 into tools/ (gitignored, SHA256-verified)
 ```
 
+`npm install` also generates `public/vendor/livekit-client.esm.mjs` (the
+LiveKit browser bundle, copied from `node_modules/livekit-client` by the
+`prepare` script / `npm run build:vendor`). That directory is gitignored:
+do not edit or commit the generated file.
+
 Terminal 1 — LiveKit SFU (dev mode; placeholder `devkey`/`secret` are
 loopback-only, see Architecture/SECURITY):
 
@@ -199,8 +204,8 @@ Decision record: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ```
 server.js                 # Node HTTP server: static hosting, /token, room/PIN registry (in-memory)
-public/                   # browser client (SPA): index.html, app.js, styles.css, vendor/livekit-client.esm.mjs
-scripts/setup-livekit.sh  # download+verify pinned livekit-server into tools/ (gitignored)
+public/                   # browser client (SPA): index.html, app.js, styles.css (vendor/ is generated on install, gitignored)
+scripts/                  # setup-livekit.sh (pinned SFU into tools/) + prepare-vendor.mjs (generates public/vendor/)
 test/integration.mjs      # Stage-2 two-browser integration gate (npm test)
 PROTOCOL.md               # normative client/server contract (v0.2)
 docs/ARCHITECTURE.md      # mesh-vs-SFU decision gate + spike evidence
