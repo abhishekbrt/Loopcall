@@ -7,9 +7,11 @@
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
+    "dev:livekit": "./tools/livekit-server --dev",
     "test": "node test/smoke.mjs"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "livekit-client": "^2.26.3",
+    "livekit-server-sdk": "^2.20.2"
   }
 }
