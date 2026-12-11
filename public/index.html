@@ -8,12 +8,12 @@
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<a class="skip-link" href="#main">Skip to content</a>
+<a id="skip-link" class="skip-link" href="#main">Skip to content</a>
 <div id="status-live" class="sr-only" aria-live="polite"></div>
 
 <!-- Landing -->
 <section id="view-landing" class="view" aria-labelledby="landing-heading">
-  <main id="main" class="shell narrow">
+  <main id="main" class="shell narrow" tabindex="-1">
     <p class="wordmark" aria-hidden="true">Loop<span>Call</span></p>
     <h1 id="landing-heading">Instant video calls, straight from your browser</h1>
     <p class="lede">No account and nothing to install. Create a room and share the link, or join one with a room code.</p>
@@ -49,7 +49,7 @@
 
 <!-- Invalid link -->
 <section id="view-invalid" class="view" hidden aria-labelledby="invalid-heading">
-  <main class="shell narrow">
+  <main id="main-invalid" class="shell narrow" tabindex="-1">
     <p class="wordmark" aria-hidden="true">Loop<span>Call</span></p>
     <div class="card">
       <h1 id="invalid-heading">This link isn’t valid</h1>
@@ -61,7 +61,7 @@
 
 <!-- Lobby -->
 <section id="view-lobby" class="view" hidden aria-labelledby="lobby-heading">
-  <main id="main-lobby" class="shell narrow">
+  <main id="main-lobby" class="shell narrow" tabindex="-1">
     <p class="wordmark" aria-hidden="true">Loop<span>Call</span></p>
     <h1 id="lobby-heading">You’re invited</h1>
 
@@ -84,7 +84,7 @@
       <input id="lobby-name" name="name" type="text" autocomplete="nickname" maxlength="24" placeholder="e.g. Alex">
 
       <label for="lobby-pin">Room PIN <span class="optional">(if the room has one)</span></label>
-      <input id="lobby-pin" name="pin" type="password" autocomplete="off" placeholder="PIN, if required">
+      <input id="lobby-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN, if required">
 
       <div class="preview-wrap">
         <video id="lobby-preview" class="mirrored" autoplay muted playsinline aria-label="Your camera preview (mirror image)"></video>
@@ -124,7 +124,7 @@
 
   <div id="call-banner" class="call-banner" role="status" hidden>Disconnected — reload to rejoin</div>
 
-  <main id="main-call" class="call-main">
+  <main id="main-call" class="call-main" tabindex="-1">
     <div id="video-grid" class="video-grid" aria-label="Participants"></div>
     <div id="local-pip" class="local-pip">
       <video id="local-preview" class="mirrored" autoplay muted playsinline aria-label="Your video (mirror image)"></video>

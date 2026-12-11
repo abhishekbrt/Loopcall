@@ -21,8 +21,11 @@ const state = {
 const $ = (sel) => document.querySelector(sel);
 const els = {
   live: $('#status-live'),
+  skipLink: $('#skip-link'),
   landing: $('#view-landing'),
+  landingHeading: $('#landing-heading'),
   invalid: $('#view-invalid'),
+  invalidHeading: $('#invalid-heading'),
   invalidMessage: $('#invalid-message'),
   lobby: $('#view-lobby'),
   lobbyHeading: $('#lobby-heading'),
@@ -31,6 +34,7 @@ const els = {
   lobbyPin: $('#lobby-pin'),
   lobbyPreview: $('#lobby-preview'),
   lobbyPreviewWrap: $('.preview-wrap'),
+  lobbyPreviewEmpty: $('#lobby-preview-empty'),
   lobbyMediaError: $('#lobby-media-error'),
   lobbyJoinError: $('#lobby-join-error'),
   lobbyNoMediaDevices: $('#lobby-no-media-devices'),
@@ -46,6 +50,7 @@ const els = {
   joinPin: $('#join-pin'),
   joinError: $('#join-error'),
   call: $('#view-call'),
+  callHeading: $('#call-heading'),
   callRoomCode: $('#call-room-code'),
   callHeadingCode: $('#call-heading-code'),
   connStatusText: $('#conn-status-text'),
@@ -58,6 +63,9 @@ const els = {
   btnCamera: $('#btn-camera'),
   btnLeave: $('#btn-leave'),
 };
+
+// Default lobby empty-preview copy (restored whenever there is no audio-only preview).
+const PREVIEW_EMPTY_DEFAULT = els.lobbyPreviewEmpty ? els.lobbyPreviewEmpty.textContent : '';
 
 // ---- aria-live announcements (polite, throttled/coalesced) ----
 let lastAnnounceAt = 0;
@@ -92,6 +100,11 @@ function showView(name) {
   els.invalid.hidden = name !== 'invalid';
   els.lobby.hidden = name !== 'lobby';
   els.call.hidden = name !== 'call';
+  // Skip link always targets the visible view’s <main>.
+  els.skipLink.href = name === 'lobby' ? '#main-lobby'
+    : name === 'call' ? '#main-call'
+    : name === 'invalid' ? '#main-invalid'
+    : '#main';
 }
 
 function showError(el, msg) {
@@ -132,12 +145,29 @@ function stopPreview() {
   state.previewStream = null;
   if (els.lobbyPreview) els.lobbyPreview.srcObject = null;
   if (els.lobbyPreviewWrap) els.lobbyPreviewWrap.classList.remove('has-preview');
+  if (els.lobbyPreviewEmpty) els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
 }
 
 function attachLobbyPreview() {
-  if (state.previewStream && state.previewStream.getTracks().some((t) => t.readyState === 'live')) {
+  const live = state.previewStream
+    ? state.previewStream.getTracks().filter((t) => t.readyState === 'live')
+    : [];
+  if (live.length === 0) {
+    els.lobbyPreview.srcObject = null;
+    els.lobbyPreviewWrap.classList.remove('has-preview');
+    els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
+    return;
+  }
+  if (live.some((t) => t.kind === 'video')) {
     els.lobbyPreview.srcObject = state.previewStream;
     els.lobbyPreviewWrap.classList.add('has-preview');
+    els.lobbyPreviewEmpty.textContent = PREVIEW_EMPTY_DEFAULT;
+  } else {
+    // Audio-only preview: no video to show — don’t fake a black preview box;
+    // keep the hint visible with audio-only copy instead.
+    els.lobbyPreview.srcObject = null;
+    els.lobbyPreviewWrap.classList.remove('has-preview');
+    els.lobbyPreviewEmpty.textContent = 'Audio only — your microphone preview is on, but there is no camera preview. Nothing is published until you press “Join call”.';
   }
 }
 
@@ -208,12 +238,16 @@ function enterLobby(roomId) {
 function enterLanding() {
   els.createName.value = state.name || '';
   els.joinName.value = state.name || '';
+  els.createPin.value = '';
+  els.joinPin.value = '';
   showView('landing');
+  els.landingHeading.focus({ preventScroll: true });
 }
 
 function enterInvalid(message) {
   els.invalidMessage.textContent = message;
   showView('invalid');
+  els.invalidHeading.focus({ preventScroll: true });
 }
 
 function route() {
@@ -628,12 +662,19 @@ async function publishLocalTracks(room) {
     for (const track of livePreviewTracks) {
       try {
         if (track.kind === 'video') {
-          if (state.audioOnly) continue;
+          if (state.audioOnly) {
+            // Don’t leave the camera running when joining audio-only.
+            try { track.stop(); } catch { /* already stopped */ }
+            continue;
+          }
           await lp.publishTrack(track, { source: Track.Source.Camera });
         } else if (track.kind === 'audio') {
           await lp.publishTrack(track, { source: Track.Source.Microphone });
         }
       } catch (err) {
+        // Stop the failed preview track before the fallbacks below acquire a
+        // competing fresh track for the same device.
+        try { track.stop(); } catch { /* already stopped */ }
         console.warn('LoopCall: publishing preview track failed', err && err.name);
       }
     }
@@ -654,6 +695,7 @@ async function publishLocalTracks(room) {
 
 async function connectToRoom(url, token) {
   showView('call');
+  els.callHeading.focus({ preventScroll: true });
   els.callBanner.hidden = true;
   setConnStatus('Connecting…', '');
   syncControls();
@@ -696,13 +738,15 @@ async function connectToRoom(url, token) {
   room.on(RoomEvent.ConnectionStateChanged, (cs) => {
     const s = String(cs).toLowerCase();
     if (state.leaving || state.room !== room) return;
-    if (s.includes('connected')) { setConnStatus('Connected', 'connected'); els.callBanner.hidden = true; }
+    // Check exact states first: 'disconnected'.includes('connected') is true,
+    // so the disconnected check must come before any 'connected' substring test.
+    if (s === 'disconnected') { setConnStatus('Disconnected', 'disconnected'); els.callBanner.hidden = false; }
+    else if (s === 'connected') { setConnStatus('Connected', 'connected'); els.callBanner.hidden = true; }
     else if (s.includes('reconnect')) { setConnStatus('Reconnecting…', ''); }
     else if (s.includes('connecting')) { setConnStatus('Connecting…', ''); }
-    else if (s.includes('disconnect')) { setConnStatus('Disconnected', 'disconnected'); }
   });
   room.on(RoomEvent.Disconnected, () => {
-    if (state.leaving) return;
+    if (state.leaving || state.room !== room) return;
     setConnStatus('Disconnected', 'disconnected');
     // Keep tiles on screen (don’t blank the grid); reload rejoins with fresh token.
     els.callBanner.hidden = false;
@@ -737,7 +781,7 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
   if (state.joining || state.room) return;
   hideError(els.lobbyJoinError);
   const name = trimName(els.lobbyName.value);
-  const pin = els.lobbyPin.value;
+  const pin = els.lobbyPin.value.trim();
   state.name = name;
   state.pin = pin;
   state.audioOnly = els.audioOnly.checked;
@@ -774,8 +818,18 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
       await connectToRoom(data.url, data.token);
     } catch (err) {
       console.warn('LoopCall: connect failed', err && err.name);
+      // Tear down any half-connected room so it can’t keep publishing or
+      // leave ghost tiles behind for the next join attempt.
+      const failedRoom = state.room;
       state.room = null;
+      if (failedRoom) {
+        try { await failedRoom.disconnect(); } catch { /* already disconnected */ }
+      }
+      state.tiles.clear();
+      els.videoGrid.replaceChildren();
+      els.callBanner.hidden = true;
       showView('lobby');
+      els.lobbyHeading.focus({ preventScroll: true });
       attachLobbyPreview();
       showError(els.lobbyJoinError, 'Couldn’t connect to the call. Check your connection and try again.');
     }
@@ -830,7 +884,9 @@ async function leaveCall(navigateHome) {
   }
 }
 
-// Stop tracks on unload (best effort; disconnect is fire-and-forget here).
+// Stop local/preview tracks on unload. No room.disconnect() here: a
+// beforeunload handler can’t await one, and LiveKit disconnects on page
+// leave via its own pagehide/beforeunload listeners.
 window.addEventListener('beforeunload', () => {
   const lp = state.room && state.room.localParticipant;
   if (lp && lp.getTrackPublications) {
@@ -851,6 +907,6 @@ document.querySelectorAll('[data-copy-invite]').forEach((btn) => {
 window.addEventListener('popstate', route);
 
 // Headings receive focus on view change (programmatic route changes).
-[els.lobbyHeading].forEach((h) => h.setAttribute('tabindex', '-1'));
+[els.landingHeading, els.invalidHeading, els.lobbyHeading, els.callHeading].forEach((h) => h.setAttribute('tabindex', '-1'));
 
 route();
