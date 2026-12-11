@@ -5,6 +5,11 @@
 import { Room, RoomEvent, Track } from '/vendor/livekit-client.esm.mjs';
 
 const ROOM_ID_RE = /^[a-z0-9]{12}$/;
+const DATA_TOPIC = 'loopcall';
+const CHAT_MAX_CHARS = 500;
+const ALLOWED_REACTIONS = ['👍', '❤️', '😂', '🎉', '👏', '🔥'];
+const ALLOWED_REACTION_SET = new Set(ALLOWED_REACTIONS);
+const localReactionOwner = { reactionEl: null, reactionTimer: null };
 
 const state = {
   name: '',
@@ -14,8 +19,19 @@ const state = {
   previewStream: null,
   room: null,
   tiles: new Map(),
+  shareTiles: new Map(),
   joining: false,
   leaving: false,
+  chatOpen: false,
+  unreadChat: 0,
+  handRaised: false,
+  handByIdentity: new Map(),
+  sharing: false,
+  statsOpen: false,
+  statsTimer: null,
+  statsInflight: false,
+  statsPrev: new Map(),
+  statsRows: new Map(),
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -62,6 +78,24 @@ const els = {
   btnMic: $('#btn-mic'),
   btnCamera: $('#btn-camera'),
   btnLeave: $('#btn-leave'),
+  btnShare: $('#btn-share'),
+  btnChat: $('#btn-chat'),
+  btnReact: $('#btn-react'),
+  btnHand: $('#btn-hand'),
+  btnStats: $('#btn-stats'),
+  chatPanel: $('#chat-panel'),
+  chatMessages: $('#chat-messages'),
+  chatInput: $('#chat-input'),
+  formChat: $('#form-chat'),
+  btnCloseChat: $('#btn-close-chat'),
+  chatUnread: $('#chat-unread'),
+  reactionPopover: $('#reaction-popover'),
+  statsPanel: $('#stats-panel'),
+  statsList: $('#stats-list'),
+  btnCloseStats: $('#btn-close-stats'),
+  sharePill: $('#share-pill'),
+  btnStopShare: $('#btn-stop-share'),
+  localHandBadge: $('#local-hand-badge'),
 };
 
 // Default lobby empty-preview copy (restored whenever there is no audio-only preview).
@@ -444,14 +478,81 @@ function updateMicIndicator(tile, participant) {
   tile.micEl.setAttribute('aria-label', muted ? 'Microphone muted' : 'Microphone on');
 }
 
-function ensureTile(participant) {
+// ---- tile helpers (camera tile + separate screen-share tile) ----
+function isScreenSharePublication(pub, track) {
+  return !!((pub && pub.source === Track.Source.ScreenShare)
+    || (track && track.source === Track.Source.ScreenShare));
+}
+function isScreenShareAudioPublication(pub, track) {
+  return !!((pub && pub.source === Track.Source.ScreenShareAudio)
+    || (track && track.source === Track.Source.ScreenShareAudio));
+}
+function tileMapFor(isShare) {
+  return isShare ? state.shareTiles : state.tiles;
+}
+// Avatar rule (PR#1 QA fix): the initials avatar is hidden whenever a video
+// element is attached/rendered in the tile, independent of the publication's
+// isMuted flag at attach time. It is re-shown only when no video element is
+// attached, or when the video is muted AND has no frames yet.
+function syncTileAvatar(tile) {
+  if (!tile || !tile.avatarEl) return;
+  const el = tile.videoEl;
+  if (!el) { tile.avatarEl.hidden = false; return; }
+  const hasFrames = el.videoWidth > 0 && el.readyState >= 2;
+  if (tile.videoMuted && !hasFrames) { tile.avatarEl.hidden = false; return; }
+  tile.avatarEl.hidden = true;
+}
+function updateHandBadge(tile, raised) {
+  if (tile && tile.handBadge) tile.handBadge.hidden = !raised;
+}
+function applyHandState(identity) {
+  if (!identity) return;
+  const raised = !!state.handByIdentity.get(identity);
+  updateHandBadge(state.tiles.get(identity), raised);
+  updateHandBadge(state.shareTiles.get(identity), raised);
+  const localId = state.room && state.room.localParticipant && state.room.localParticipant.identity;
+  if (els.localHandBadge && identity === localId) els.localHandBadge.hidden = !raised;
+}
+function floatReactionOn(container, owner, emoji) {
+  if (!container) return;
+  if (owner && owner.reactionEl) { owner.reactionEl.remove(); owner.reactionEl = null; }
+  if (owner && owner.reactionTimer) { clearTimeout(owner.reactionTimer); owner.reactionTimer = null; }
+  const el = document.createElement('div');
+  el.className = 'reaction-float';
+  el.setAttribute('aria-hidden', 'true');
+  el.textContent = emoji;
+  container.appendChild(el);
+  if (owner) {
+    owner.reactionEl = el;
+    owner.reactionTimer = setTimeout(() => {
+      el.remove();
+      if (owner.reactionEl === el) owner.reactionEl = null;
+      owner.reactionTimer = null;
+    }, 2600);
+  } else {
+    setTimeout(() => { el.remove(); }, 2600);
+  }
+}
+function showReactionFloat(participant, emoji) {
+  if (!participant) return;
+  const isLocal = state.room && participant === state.room.localParticipant;
+  if (isLocal) { floatReactionOn(els.localPreview.parentElement, localReactionOwner, emoji); return; }
+  const tile = state.tiles.get(participant.identity)
+    || state.shareTiles.get(participant.identity)
+    || ensureTile(participant);
+  floatReactionOn(tile.el, tile, emoji);
+}
+
+function ensureTile(participant, isShare = false) {
   const identity = participant.identity;
-  const existing = state.tiles.get(identity);
+  const map = tileMapFor(isShare);
+  const existing = map.get(identity);
   if (existing) return existing;
 
   const el = document.createElement('div');
-  el.className = 'tile';
+  el.className = isShare ? 'tile share-tile' : 'tile';
   el.dataset.identity = identity;
+  el.dataset.source = isShare ? 'screen_share' : 'camera';
 
   const avatarEl = document.createElement('div');
   avatarEl.className = 'tile-avatar';
@@ -476,31 +577,62 @@ function ensureTile(participant) {
   const nameEl = document.createElement('span');
   nameEl.className = 'tile-name';
   nameEl.textContent = participantDisplayName(participant);
+  const handBadge = document.createElement('span');
+  handBadge.className = 'hand-badge';
+  handBadge.hidden = !state.handByIdentity.get(identity);
+  handBadge.textContent = '✋';
+  const handSr = document.createElement('span');
+  handSr.className = 'sr-only';
+  handSr.textContent = 'hand raised';
+  handBadge.appendChild(handSr);
   label.appendChild(micEl);
+  label.appendChild(handBadge);
   label.appendChild(nameEl);
+  if (isShare) {
+    const kindEl = document.createElement('span');
+    kindEl.className = 'tile-kind';
+    kindEl.textContent = 'Screen';
+    label.appendChild(kindEl);
+  }
 
   el.appendChild(avatarEl);
   el.appendChild(label);
 
-  const tile = { el, avatarEl, circle, micEl, nameEl, videoEl: null, audioEl: null, participant };
-  state.tiles.set(identity, tile);
-  // Stable join order: append on connect, never re-sort.
+  const tile = {
+    el, avatarEl, circle, micEl, nameEl, handBadge,
+    videoEl: null, audioEl: null, participant, isShare,
+    videoMuted: false, reactionEl: null, reactionTimer: null,
+  };
+  map.set(identity, tile);
+  // Stable join order: append on connect, never re-sort other tiles.
+  // (A share tile is only *visually* first via CSS `order`, DOM order of
+  // the camera tiles is untouched.)
   els.videoGrid.appendChild(el);
   updateMicIndicator(tile, participant);
   return tile;
 }
 
-function removeTile(participant) {
-  const tile = state.tiles.get(participant.identity);
+function destroyTile(map, identity) {
+  const tile = map.get(identity);
   if (!tile) return;
+  if (tile.reactionTimer) { clearTimeout(tile.reactionTimer); tile.reactionTimer = null; }
+  if (tile.reactionEl) { tile.reactionEl.remove(); tile.reactionEl = null; }
   if (tile.videoEl) { tile.videoEl.remove(); tile.videoEl = null; }
   if (tile.audioEl) { tile.audioEl.remove(); tile.audioEl = null; }
   tile.el.remove();
-  state.tiles.delete(participant.identity);
+  map.delete(identity);
+}
+
+function removeTile(participant) {
+  destroyTile(state.tiles, participant.identity);
+  destroyTile(state.shareTiles, participant.identity);
+  state.handByIdentity.delete(participant.identity);
 }
 
 function attachTrackToTile(participant, track, publication) {
-  const tile = ensureTile(participant);
+  const isShareVideo = track.kind === Track.Kind.Video && isScreenSharePublication(publication, track);
+  const isShareAudio = track.kind === Track.Kind.Audio && isScreenShareAudioPublication(publication, track);
+  const tile = ensureTile(participant, isShareVideo || isShareAudio);
   tile.participant = participant;
   tile.nameEl.textContent = participantDisplayName(participant);
   tile.circle.textContent = initialsFor(participantDisplayName(participant));
@@ -513,9 +645,15 @@ function attachTrackToTile(participant, track, publication) {
     const el = track.attach();
     el.autoplay = true;
     el.playsInline = true;
+    if (isShareVideo) el.classList.add('share-video');
     tile.el.insertBefore(el, tile.avatarEl);
     tile.videoEl = el;
-    tile.avatarEl.hidden = !!(publication && publication.isMuted);
+    // Avatar fix: hide based on the attached/rendered video element itself,
+    // not on publication.isMuted at this instant (PR#1 QA bug).
+    tile.videoMuted = !!(publication && publication.isMuted);
+    el.addEventListener('playing', () => { tile.videoMuted = false; syncTileAvatar(tile); });
+    el.addEventListener('emptied', () => syncTileAvatar(tile));
+    syncTileAvatar(tile);
   } else if (track.kind === Track.Kind.Audio) {
     if (tile.audioEl) {
       try { track.detach(tile.audioEl); } catch { /* noop */ }
@@ -531,8 +669,17 @@ function attachTrackToTile(participant, track, publication) {
   updateMicIndicator(tile, participant);
 }
 
-function detachTrackFromTile(participant, track) {
-  const tile = state.tiles.get(participant.identity);
+function detachTrackFromTile(participant, track, publication) {
+  const isShareVideo = track.kind === Track.Kind.Video && isScreenSharePublication(publication, track);
+  const isShareAudio = track.kind === Track.Kind.Audio && isScreenShareAudioPublication(publication, track);
+  if (isShareVideo) {
+    // Screen share ended/unpublished for this participant: remove the whole
+    // share tile (its camera tile is a separate entry and stays put).
+    destroyTile(state.shareTiles, participant.identity);
+    return;
+  }
+  const tile = tileMapFor(isShareAudio).get(participant.identity)
+    || state.tiles.get(participant.identity);
   if (!tile) return;
   if (track.kind === Track.Kind.Video) {
     if (tile.videoEl) {
@@ -540,7 +687,8 @@ function detachTrackFromTile(participant, track) {
       tile.videoEl.remove();
       tile.videoEl = null;
     }
-    tile.avatarEl.hidden = false;
+    tile.videoMuted = false;
+    syncTileAvatar(tile);
   } else if (track.kind === Track.Kind.Audio) {
     if (tile.audioEl) {
       try { track.detach(tile.audioEl); } catch { /* noop */ }
@@ -719,18 +867,20 @@ async function connectToRoom(url, token) {
   });
   room.on(RoomEvent.TrackUnsubscribed, (track, pub, p) => {
     if (p === room.localParticipant) return;
-    detachTrackFromTile(p, track);
+    detachTrackFromTile(p, track, pub);
   });
   room.on(RoomEvent.TrackMuted, (pub, p) => {
     if (p === room.localParticipant) { updateLocalPip(); syncControls(); return; }
-    const tile = ensureTile(p);
-    if (pub.kind === Track.Kind.Video) tile.avatarEl.hidden = false;
+    const isShare = pub.source === Track.Source.ScreenShare;
+    const tile = ensureTile(p, isShare);
+    if (pub.kind === Track.Kind.Video) { tile.videoMuted = true; syncTileAvatar(tile); }
     updateMicIndicator(tile, p);
   });
   room.on(RoomEvent.TrackUnmuted, (pub, p) => {
     if (p === room.localParticipant) { updateLocalPip(); syncControls(); return; }
-    const tile = ensureTile(p);
-    if (pub.kind === Track.Kind.Video && tile.videoEl) tile.avatarEl.hidden = true;
+    const isShare = pub.source === Track.Source.ScreenShare;
+    const tile = ensureTile(p, isShare);
+    if (pub.kind === Track.Kind.Video) { tile.videoMuted = false; syncTileAvatar(tile); }
     updateMicIndicator(tile, p);
   });
   room.on(RoomEvent.LocalTrackPublished, () => { updateLocalPip(); syncControls(); });
