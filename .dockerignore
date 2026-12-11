@@ -1,0 +1,16 @@
+# Image only needs server.js, public/, package*.json (+ node_modules from
+# `npm ci` inside the build). Keep the build context lean and secret-free.
+.git
+.github
+node_modules
+tools
+test
+test-results
+playwright-report
+docs
+scripts
+deploy
+.env
+.env.*
+*.log
+.DS_Store
