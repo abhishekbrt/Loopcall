@@ -8,10 +8,13 @@
   "scripts": {
     "start": "node server.js",
     "dev:livekit": "./tools/livekit-server --dev",
-    "test": "node test/smoke.mjs"
+    "test": "node test/integration.mjs"
   },
   "dependencies": {
     "livekit-client": "^2.26.3",
     "livekit-server-sdk": "^2.20.2"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.0"
   }
 }
