@@ -1,0 +1,93 @@
+# LoopCall production stack — see docs/DEPLOYMENT.md (runbook) before first use.
+#
+# Target: a single Linux VM with a public IP (LiveKit uses host networking,
+# which is Linux-only — the same constraint as LiveKit's official generated
+# compose, https://docs.livekit.io/transport/self-hosting/vm/).
+#
+# Secrets: copy .env.production.example to .env in THIS directory on the VM,
+# fill in real values, `chmod 600 .env`. Compose reads ./.env automatically
+# for ${...} interpolation below. Never commit .env or livekit.generated.yaml.
+#
+# Port exposure: Caddy (80/443) is the only public entry for app + signaling.
+# LiveKit binds the VM host directly (7880 stays host-local behind Caddy;
+# 7881, 3478/udp, 5349, 50000-60000/udp are the public LiveKit ports — see the
+# firewall table in docs/DEPLOYMENT.md). The app publishes no host ports.
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      LIVEKIT_URL: wss://livekit.${DOMAIN}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in deploy/.env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in deploy/.env}
+    extra_hosts:
+      # App -> LiveKit RoomService calls use the public wss:// name derived
+      # above; resolve it to the host gateway inside this container so those
+      # calls reach Caddy on the host without public-IP hairpin NAT. (The
+      # browser, outside this container, keeps using public DNS.)
+      - "livekit.${DOMAIN:?set DOMAIN in deploy/.env}:host-gateway"
+    depends_on:
+      - livekit
+    # No host ports: only Caddy reaches the app (reverse_proxy app:3000).
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  livekit:
+    # Pinned to the version this repo is built/tested against (binary in
+    # tools/, scripts/setup-livekit.sh). Tag verified on Docker Hub:
+    # https://hub.docker.com/r/livekit/livekit-server/tags (v1.14.0).
+    image: livekit/livekit-server:v1.14.0
+    restart: unless-stopped
+    # Official VM pattern: host networking for optimal media performance
+    # (https://docs.livekit.io/transport/self-hosting/deployment/).
+    # Consequence: ports bind on the VM host directly; do not also publish
+    # them via `ports:` (host networking ignores `ports:` mappings).
+    network_mode: host
+    command: ["--config", "/etc/livekit/livekit.yaml"]
+    volumes:
+      # Rendered from livekit.yaml + .env via envsubst on the VM
+      # (see docs/DEPLOYMENT.md). Contains the real API secret — gitignored.
+      - ./livekit.generated.yaml:/etc/livekit/livekit.yaml:ro
+      # Caddy-provisioned TLS cert/key for turn.${DOMAIN}, used by LiveKit's
+      # embedded TURN/TLS server (turn.cert_file/key_file in livekit.yaml).
+      - caddy_data:/caddy-data:ro
+    # No depends_on: Caddy must obtain the turn.* cert before LiveKit can
+    # load its cert_file, so `caddy` cannot be a hard startup dependency
+    # (and caddy depends_on this service). Start Caddy first and let it
+    # provision certs, then start the rest — DEPLOYMENT.md startup order.
+    # `restart: unless-stopped` also self-heals this ordering on reboot.
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in deploy/.env}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@example.com}
+    extra_hosts:
+      # LiveKit signaling (7880) lives on the host (host networking), not on
+      # the compose bridge network. On Linux, host.docker.internal must be
+      # mapped to the host gateway explicitly.
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+      - livekit
+
+volumes:
+  caddy_data:
+  caddy_config:

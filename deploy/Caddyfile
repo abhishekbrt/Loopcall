@@ -1,0 +1,33 @@
+# LoopCall Caddyfile — stock Caddy 2 (Layer 7 HTTPS) for the app and for
+# LiveKit signaling. DOMAIN / ACME_EMAIL come from deploy/.env via compose
+# `environment:` (Caddyfile {$VAR} env placeholders expand before parsing).
+#
+# TURN is NOT proxied here: stock Caddy is an HTTP (L7) proxy and cannot do
+# Layer-4 SNI routing of TURN/TLS. The turn. site below exists only so Caddy
+# obtains a cert for turn.${DOMAIN}; TURN/TLS clients connect directly to
+# LiveKit's embedded TURN server on port 5349 (host networking), which
+# terminates TLS with that cert/key (see livekit.yaml). Official generated
+# stacks instead use the custom livekit/caddyl4 image with L4 routing on
+# 443 — see "Deviations from the official generated pattern" in
+# docs/DEPLOYMENT.md for the trade-off and upgrade path.
+
+{
+	email {$ACME_EMAIL}
+}
+
+app.{$DOMAIN} {
+	reverse_proxy app:3000
+}
+
+livekit.{$DOMAIN} {
+	# LiveKit runs with host networking, so signaling :7880 is bound on the
+	# VM host, not on the compose bridge network. Reach it via the host
+	# gateway (extra_hosts in docker-compose.yml). WebSocket upgrade is
+	# handled by reverse_proxy automatically.
+	reverse_proxy host.docker.internal:7880
+}
+
+turn.{$DOMAIN} {
+	# Cert-provisioning only — no TURN proxying here (see header comment).
+	respond "LoopCall TURN/TLS endpoint: connect directly to port 5349\n" 404
+}
