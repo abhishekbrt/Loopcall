@@ -13,23 +13,27 @@ The stack follows LiveKit's official self-hosting VM guidance:
 
 | Source | What was taken from it |
 |---|---|
-| <https://docs.livekit.io/transport/self-hosting/vm/> | Docker Compose + Caddy stack shape (`livekit/generate` emits `caddy.yaml`, `docker-compose.yaml`, `livekit.yaml`, `redis.conf`); all services `network_mode: host`; Caddy provisions certs automatically (Let's Encrypt/ZeroSSL) once DNS points at the VM; firewall list; "certificate obtained successfully" log check; upgrade = change the `livekit/livekit-server:v…` image tag |
-| <https://docs.livekit.io/transport/self-hosting/deployment/> | Production `livekit.yaml` keys (`port`, `rtc.tcp_port`, `port_range_start/end`, `use_external_ip`, `turn.enabled/domain/tls_port`); embedded TURN is the supported path (auth integrated with signaling — only already-signaled clients can use it); TURN/TLS example `tls_port: 5349` with `cert_file`/`key_file` when TLS is terminated in LiveKit; "host networking should be used" for Dockerized LiveKit |
-| <https://github.com/livekit/livekit/blob/master/config-sample.yaml> | Exact `turn:` keys on server 1.14.x: `enabled`, `tls_port` (default 5349), `udp_port` (default 3478), `domain`, `cert_file`/`key_file` (or `LIVEKIT_TURN_CERT`/`LIVEKIT_TURN_KEY` env vars), and `external_tls` (only when an L4 proxy in front terminates TLS) |
+| <https://docs.livekit.io/transport/self-hosting/vm/> | Docker Compose + Caddy stack shape (`livekit/generate` emits `caddy.yaml`, `docker-compose.yaml`, `livekit.yaml`, `redis.conf`); all services `network_mode: host`; Caddy provisions certs automatically (Let's Encrypt/ZeroSSL) once DNS points at the VM; firewall list (443 = "primary HTTPS and TURN/TLS", 80, 7881/tcp, 3478/udp, 50000–60000/udp); "certificate obtained successfully" log check; upgrade = change the `livekit/livekit-server:v…` image tag |
+| <https://docs.livekit.io/transport/self-hosting/deployment/> | Production `livekit.yaml` keys (`port`, `rtc.tcp_port`, `port_range_start/end`, `use_external_ip`); embedded TURN is the supported path (auth integrated with signaling — only already-signaled clients can use it); TURN/TLS via a Layer-4 load balancer in front of the TURN port; "if not using a load balancer, `turn.tls_port` needs to be set to 443, as that will be the port that's advertised to clients"; host networking recommended for Dockerized LiveKit |
+| <https://github.com/livekit/livekit/blob/master/config-sample.yaml> | Exact 1.14.x `turn:` keys: `enabled`, `tls_port` (listen port; default 5349), `udp_port` (default 3478), `domain`, `external_tls` (L4 terminator in front ⇒ LiveKit expects plaintext on `tls_port`), `proxy_protocol` (+ trusted loopback CIDRs), `relay_range_start/end` |
+| Pinned binary 1.14.0 (`strings` on `tools/livekit-server`) | The advertised TURN/TLS URL is the literal `turns:%s:443?transport=tcp` — clients are **always** told `turns://<turn-domain>:443`, whatever `tls_port` listens on. This is why TLS must be terminated by an L4 listener on :443 in front of LiveKit (§7) |
 | <https://hub.docker.com/r/livekit/livekit-server/tags> + <https://github.com/livekit/livekit/releases/tag/v1.14.0> | `livekit/livekit-server:v1.14.0` exists and matches the binary this repo pins in `scripts/setup-livekit.sh` |
+| <https://hub.docker.com/r/livekit/caddyl4/tags> | `livekit/caddyl4` ("Caddy build with Layer4 and YAML") — pinned here as `v2.11.3` |
 
-Architecture (single VM):
+Architecture (single VM; Caddy and LiveKit both host-networked):
 
 ```
                          public internet
-  browser ──https://app.DOMAIN──────► Caddy :443 ──► app:3000        (compose bridge)
-  browser ──wss://livekit.DOMAIN────► Caddy :443 ──► host.docker.internal:7880
-                                                             (LiveKit, host network)
+  browser ──https://app.DOMAIN──────┐
+  browser ──wss://livekit.DOMAIN────┤  Caddy (livekit/caddyl4) L4 :443/tcp
+  browser ──turns://turn.DOMAIN:443─┘  routes by TLS SNI, terminates TLS,
+                                       proxies plaintext to loopback:
+                                         app.*    -> 127.0.0.1:3000 (app)
+                                         livekit.*-> 127.0.0.1:7880 (signaling)
+                                         turn.*   -> 127.0.0.1:5349 (embedded TURN)
   browser ──direct media──► LiveKit host ports: 50000-60000/udp, 7881/tcp
   browser ──TURN/UDP──────► LiveKit embedded TURN :3478/udp
-  browser ──TURN/TLS──────► LiveKit embedded TURN :5349/tcp
-                            (TLS terminated by LiveKit with the cert/key
-                             Caddy provisioned for turn.DOMAIN)
+  browser ──TURN relay────► LiveKit relay ports :30000-32000/udp (pinned)
 ```
 
 There is deliberately **no coturn service**. LiveKit's embedded TURN server
@@ -46,7 +50,8 @@ unused coturn container would only add an untested attack surface.
 - **Linux VM with a public IP** (host networking is Linux-only; Docker
   Desktop on macOS/Windows cannot run this stack as-is). Any mainstream
   cloud VM works; LiveKit recommends compute-optimized types and fast
-  networking for production load.
+  networking for production load. Nothing else may already own host
+  ports 80/443 on the VM (Caddy's L4 listener binds :443 directly).
 - **Docker Engine + the Compose plugin** (`docker compose version` works)
   on the VM. Rootless Docker is not assumed; `sudo` for the commands below
   is fine.
@@ -55,115 +60,125 @@ unused coturn container would only add an untested attack surface.
   pointing at the VM for all three names:
   `app.<DOMAIN>`, `livekit.<DOMAIN>`, `turn.<DOMAIN>`.
   Both the primary and TURN domains must resolve to the VM before Caddy
-  starts, or ACME issuance fails (official VM docs, "DNS" section).
-- **`envsubst`** on the VM for one render step
+  provisions certificates, or ACME issuance fails (official VM docs, "DNS").
+- **`envsubst`** on the VM for the render steps
   (`sudo apt install gettext-base` on Debian/Ubuntu). If unavailable, edit
-  the three placeholders in `livekit.yaml` by hand instead (same result).
+  the placeholders in copies of the templates by hand instead (same result).
 - **Firewall / cloud security group** — open exactly:
 
   | Port | Proto | Service | Public? |
   |---|---|---|---|
-  | 80 | tcp | Caddy ACME issuance | yes |
-  | 443 | tcp | Caddy: HTTPS app + `wss://` signaling | yes |
-  | 443 | udp | Caddy HTTP/3 (optional; harmless if unused) | yes |
+  | 443 | tcp | Caddy L4: HTTPS app + `wss://` signaling + TURN/TLS (SNI-routed) | yes |
+  | 80 | tcp | ACME issuance (official list; this config exercises TLS-ALPN-01 on 443, 80 is kept open per official guidance) | yes |
   | 7881 | tcp | LiveKit WebRTC-over-TCP fallback (`rtc.tcp_port`; cannot sit behind a TLS proxy) | yes |
   | 3478 | udp | LiveKit embedded TURN/UDP (`turn.udp_port`) | yes |
-  | 5349 | tcp | LiveKit embedded TURN/TLS (`turn.tls_port`, direct to LiveKit) | yes |
   | 50000–60000 | udp | LiveKit WebRTC media (`rtc.port_range_*`) | yes |
-  | 7880 | tcp | LiveKit signaling/application API | **no** — host-local only, behind Caddy |
+  | 30000–32000 | udp | LiveKit TURN relay allocations (`turn.relay_range_*`, pinned in `livekit.yaml`; 1.14's unpinned default is 30000–40000 — whatever range is configured must match this firewall row) | yes |
+  | 7880, 5349 | tcp | LiveKit signaling, TURN listen port | **no** — host/loopback only, behind Caddy |
+  | 3000 | tcp | LoopCall app | **no** — loopback publish only (`127.0.0.1:3000`) for Caddy |
 
-  (Official VM firewall list: 443, 80, 7881/tcp, 3478/udp, 50000-60000/udp.
-  5349/tcp is added here because this stack terminates TURN/TLS directly in
-  LiveKit instead of behind an L4 proxy on 443 — see §7.)
+  (Official VM firewall list: 443 "primary HTTPS and TURN/TLS", 80, 7881/tcp,
+  3478/udp, 50000–60000/udp. The relay-range row is added because relayed
+  TURN media needs inbound UDP to the allocation ports; there is no
+  HTTP/3 listener in this config, so no 443/udp.)
 
-- `curl` on the VM (for checks) and a **second device on a different
-  network** (e.g. phone on mobile data vs. laptop on Wi-Fi) for the final
-  verification in §5.
+- `curl` and `openssl` on the VM (for checks) and a **second device on a
+  different network** (e.g. phone on mobile data vs. laptop on Wi-Fi) for
+  the final verification in §5.
 
 ## 3. Files
 
 | File | Purpose |
 |---|---|
 | `Dockerfile` (repo root) | App image: `node:22-alpine`, `npm ci --omit=dev`, copies `server.js` + `public/`, runs as `node`, `EXPOSE 3000`. No build step (client is static + vendored). |
-| `.dockerignore` | Lean build context; excludes `tools/`, `test/`, `docs/`, `.git`, and any local `.env`. |
-| `deploy/docker-compose.yml` | `app` (build `..`, no host ports, `/health` healthcheck), `livekit` (`livekit/livekit-server:v1.14.0`, host network, `--config /etc/livekit/livekit.yaml`), `caddy` (`caddy:2-alpine`, ports 80/443 (+443/udp), `caddy_data`/`caddy_config` volumes). |
+| `.dockerignore` | Lean build context; excludes `tools/`, `test/`, `docs/`, `.git`, and any local env files. |
+| `deploy/docker-compose.yml` | `app` (build `..`, `/health` healthcheck, loopback-only `127.0.0.1:3000` publish), `livekit` (`livekit/livekit-server:v1.14.0`, host network, `--config /etc/livekit/livekit.yaml`), `caddy` (`livekit/caddyl4:v2.11.3`, host network, `run --config /etc/caddy.yaml --adapter yaml`, `caddy_data` volume). No `ports:` on host-networked services (ignored there). |
 | `deploy/livekit.yaml` | Committed **template** (placeholders only). Rendered on the VM to `livekit.generated.yaml` by `envsubst` (see §4). |
-| `deploy/Caddyfile` | Stock Caddy 2 L7 config: `app.${DOMAIN}` → `app:3000`; `livekit.${DOMAIN}` → `host.docker.internal:7880`; `turn.${DOMAIN}` site exists only to provision its certificate (see §7). |
-| `deploy/.env.production.example` | Template for `deploy/.env` (DOMAIN, LiveKit key/secret, ACME email). Placeholders only. |
-| `deploy/.env`, `deploy/livekit.generated.yaml` | **On the VM only, gitignored, never commit.** |
+| `deploy/caddy.yaml` | Committed **template** for the Layer-4 Caddy config (SNI routes + `automate` cert list). Rendered to `caddy.generated.yaml` by `envsubst`. (Stock Caddy has no L4/`Caddyfile` syntax for this — YAML is the caddyl4-native form, as in the official generator.) |
+| `deploy/.env.production.example` | Template for `deploy/.env.production` (DOMAIN, LiveKit key/secret). Placeholders only. |
+| `deploy/check-env.sh` | Placeholder guard: fails (nonzero, listing `file:line` offenders, never printing secret values) if any `CHANGE_ME`/`${...}` placeholder remains in `.env.production`, `livekit.generated.yaml`, or `caddy.generated.yaml`, or required values are missing/short. Run it before every `up`. |
+| `deploy/.env.production`, `deploy/livekit.generated.yaml`, `deploy/caddy.generated.yaml` | **On the VM only, gitignored, never commit.** |
 
-Why a rendered LiveKit config instead of `${VAR}` in the committed file?
+Why rendered configs instead of `${VAR}` inside the committed files?
 LiveKit treats its YAML values literally (keys are `name: secret` pairs in
-the file), so secrets must be substituted before the container starts.
-Compose `environment:` interpolation covers the *app* service (it reads
-`LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`/`LIVEKIT_URL` from env), and the
-`envsubst` render covers *LiveKit* — both rendered from the same
-`deploy/.env`, so the pair cannot drift apart if you follow §4.
+the file) and Caddy's YAML needs concrete SNI names, so values are
+substituted before the containers start. Compose env interpolation covers
+the *app* service (it reads `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`/
+`LIVEKIT_URL` from `--env-file`), and the two `envsubst` renders cover
+*LiveKit* and *Caddy* — all from the same `deploy/.env.production`, so the
+values cannot drift apart if you follow §4. `check-env.sh` then proves no
+template placeholder survived on either side (compose's `${VAR:?}` alone
+only catches *empty* values, not an unedited `CHANGE_ME…` pair).
 
 ## 4. Step-by-step
 
-All commands run **on the VM**, from the repo root, unless noted.
+**All commands in this section run from the repository root** (the checkout
+root containing `deploy/`, `Dockerfile`, `server.js`). Paths below are
+relative to that root — do not `cd` anywhere; every compose command uses
+the explicit form
+`docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production …`
+so the project file and env file are unambiguous.
 
 1. **DNS first.** Create the three A records (§2) and confirm from anywhere:
    `getent hosts app.<DOMAIN> livekit.<DOMAIN> turn.<DOMAIN>` (or
    `host <name>`) shows the VM's public IP.
 2. **Firewall.** Open the ports in §2 (cloud security group *and* host
    firewall, if any). Example with `ufw`:
-   `sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp && sudo ufw allow 7881,5349/tcp && sudo ufw allow 3478/udp && sudo ufw allow 50000:60000/udp`
-   (adjust to your provider's UI; port 7880 stays closed).
+   `sudo ufw allow 80,443/tcp && sudo ufw allow 7881/tcp && sudo ufw allow 3478/udp && sudo ufw allow 50000:60000/udp && sudo ufw allow 30000:32000/udp`
+   (adjust to your provider's UI; 7880/5349/3000 stay closed to the internet).
 3. **Env file (secrets live here, never in git):**
 
    ```bash
-   cd deploy
-   cp .env.production.example .env
-   chmod 600 .env
-   # edit .env: DOMAIN, ACME_EMAIL, and generate fresh credentials:
+   cp deploy/.env.production.example deploy/.env.production
+   chmod 600 deploy/.env.production
+   # edit deploy/.env.production: DOMAIN, and generate fresh credentials:
    openssl rand -hex 8    # -> LIVEKIT_API_KEY
    openssl rand -hex 32   # -> LIVEKIT_API_SECRET  (>= 32 chars; hex only)
+   deploy/check-env.sh    # expected to FAIL here (CHANGE_ME in .env.production,
+                          # rendered configs not created yet) — that is the guard working
    ```
-
-4. **Render the LiveKit config** (same values, one source of truth):
+4. **Render the two configs** (same env file, one source of truth):
 
    ```bash
-   set -a; . ./.env; set +a
+   set -a; . deploy/.env.production; set +a
    envsubst '$DOMAIN $LIVEKIT_API_KEY $LIVEKIT_API_SECRET' \
-     < livekit.yaml > livekit.generated.yaml
-   chmod 600 livekit.generated.yaml
-   grep -n 'CHANGE_ME\|\${' livekit.generated.yaml && echo "PLACEHOLDERS REMAIN - STOP" || echo "render OK"
+     < deploy/livekit.yaml > deploy/livekit.generated.yaml
+   envsubst '$DOMAIN' \
+     < deploy/caddy.yaml > deploy/caddy.generated.yaml
+   chmod 600 deploy/livekit.generated.yaml deploy/caddy.generated.yaml
+   deploy/check-env.sh    # MUST print OK now — covers .env.production AND both
+                          # rendered files; do not proceed on failure
    ```
 
-   The `grep` must print nothing (`render OK`). If you see `CHANGE_ME`,
-   your `.env` still holds template values — fix it before continuing.
-   (Manual alternative without `envsubst`: replace the three placeholders
-   in a copy named `livekit.generated.yaml`, same `chmod 600`.)
-5. **Start Caddy first and let it provision certificates** (chicken-and-egg:
-   LiveKit cannot load `turn.cert_file` until Caddy has written it):
+   (Manual alternative without `envsubst`: replace the placeholders in copies
+   named `deploy/livekit.generated.yaml` / `deploy/caddy.generated.yaml`,
+   same `chmod 600`, then let `check-env.sh` verify.)
+5. **Start the stack.** Startup order is *not* a footgun in this design —
+   there is no cert chicken-and-egg: LiveKit loads no certificate files
+   (`external_tls`), so it starts immediately; Caddy provisions the three
+   certificates asynchronously once DNS + :443 are reachable, and only
+   client TLS (HTTPS/wss/TURN-TLS handshakes) waits on that. Compose
+   `depends_on` (`app → livekit`, `caddy → app + livekit`) just fixes
+   container start order within the one `up`:
 
    ```bash
-   docker compose up -d caddy
-   docker compose logs -f caddy   # wait for: certificate obtained successfully
-   docker compose exec caddy ls /data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/
-   # expect: app.<DOMAIN>  livekit.<DOMAIN>  turn.<DOMAIN>
+   docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production up -d --build
+   docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production ps
+   docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production logs -f caddy
+   # wait for three "certificate obtained successfully" lines (app/livekit/turn names)
    ```
 
-   If your issuer directory differs (e.g. ZeroSSL), adjust the
-   `cert_file`/`key_file` paths in `livekit.generated.yaml` to the actual
-   `turn.<DOMAIN>` files you see, then re-check step 4's grep.
-6. **Start the rest:**
+6. **Smoke-test from the VM:**
 
    ```bash
-   docker compose up -d --build
-   docker compose ps      # app + livekit + caddy up; app (healthy) via /health
-   ```
-
-   Reboots are safe in any order: `restart: unless-stopped` on all three
-   services retries LiveKit until the cert files exist.
-7. **Smoke-test from the VM:**
-
-   ```bash
-   curl -fsS https://app.<DOMAIN>/health        # {"ok":true} via Caddy
-   curl -fsS https://livekit.<DOMAIN>/          # a LiveKit response (not a proxy 502)
-   curl -s -o /dev/null -w '%{http_code}\n' https://turn.<DOMAIN>/   # 404 dummy page is expected (cert-only site)
+   curl -fsS https://app.<DOMAIN>/health
+   # {"ok":true} — exercises Caddy L4 app.* route -> 127.0.0.1:3000
+   curl -s -o /dev/null -w '%{http_code}\n' https://livekit.<DOMAIN>/
+   # any LiveKit HTTP response (not a proxy 502) — livekit.* route -> :7880
+   echo | openssl s_client -connect turn.<DOMAIN>:443 -servername turn.<DOMAIN> 2>/dev/null \
+     | grep -E 'subject=|Verify return code'
+   # valid cert for turn.<DOMAIN> — TURN is not HTTP, so no HTTP body follows;
+   # the TLS handshake + correct cert is the expected result here
    ```
 
 ## 5. Verification checklist (required before calling it "deployed")
@@ -180,97 +195,117 @@ Run from real devices — the VM-side checks above cannot prove media works.
       never touches.
 - [ ] The in-call **stats panel** shows live per-track bitrate/fps/RTT for
       both participants (see README "Stats panel").
-- [ ] **TURN relay evidence (if feasible):** on a network that blocks the
-      UDP media range (or in `chrome://webrtc-internals`), the selected
-      candidate pair should show a `relay` candidate / `turn` transport
-      towards `turn.<DOMAIN>`. Record what you observed; if you cannot
-      create such a network, say so rather than claiming TURN is proven.
-- [ ] `docker compose logs livekit` shows no repeated cert/external-IP
-      errors, and `docker compose ps` stays healthy across a
-      `docker compose restart`.
+- [ ] **TURN evidence, explicitly recorded** (this is the part a localhost
+      test cannot show):
+      - the TURN URLs the client was actually given — e.g. in
+        `chrome://webrtc-internals` or client logs, expect
+        `turns://turn.<DOMAIN>:443?transport=tcp` and
+        `turn:<DOMAIN>:3478?transport=udp` (LiveKit advertises TURN/TLS on
+        :443 by construction — see §1/§7; if you instead observe a :5349
+        URL, something is wrong with this deploy);
+      - on a network that blocks the UDP media range (or in
+        `chrome://webrtc-internals`), the selected candidate pair should
+        show a `relay` candidate / `turn` transport, with relay ports
+        inside the pinned 30000–32000 range;
+      - record what you observed. If you cannot create such a network, say
+        so rather than claiming TURN is proven.
+- [ ] `docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production logs livekit`
+      shows no repeated TURN/external-IP errors, and
+      `docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production ps`
+      stays healthy across a restart.
 
 ## 6. Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Caddy logs never say `certificate obtained successfully` | DNS for one of the three names doesn't resolve to this VM (check A *and* AAAA), or port 80 is blocked. The official VM docs call this out: if certs aren't obtained, the server couldn't be reached from the internet. |
-| LiveKit crash-loops on `cert_file` | Started before Caddy issued the `turn.*` cert. Normal on cold start — see §4 step 5 order; it self-heals once the files land in `caddy_data`. If it persists, compare the `cert_file` path in `livekit.generated.yaml` with `docker compose exec caddy ls -R /data/caddy/certificates/` (issuer directory may differ). |
-| Clients connect to signaling but media never flows | UDP range blocked: open `50000-60000/udp` and `3478/udp` in *both* the cloud security group and host firewall. `rtc.tcp_port` 7881/tcp is the TCP fallback, not a substitute for the UDP range. |
-| External clients see a wrong/unreachable server IP in candidates | `use_external_ip: true` relies on STUN discovery; on hosts where that fails, set `rtc.node_ip: <public IP>` and `use_external_ip: false` in `livekit.generated.yaml` and restart LiveKit. |
-| App container can't reach LiveKit API (`502` on join) but browsers can sign in | App→LiveKit calls use the public name; the `extra_hosts: livekit.${DOMAIN}:host-gateway` mapping in `docker-compose.yml` should route them via the host/Caddy. Confirm the mapping survived your `.env`/compose edits. |
-| `https://livekit.<DOMAIN>/` works but joins fail on restrictive (corporate) networks | TURN/TLS here is direct-to-LiveKit on **5349/tcp** (§7). Networks that only allow 443 cannot reach it; clients then depend on the UDP/TCP paths. See the L4 upgrade path in §7. |
-| Compose refuses to start / empty values | `.env` missing or a required var empty: `${VAR:?...}` interpolation fails fast by design. Re-check `deploy/.env` (§4 step 3) — and never substitute real values into the committed template files. |
+| Caddy logs never say `certificate obtained successfully` | DNS for one of the three names doesn't resolve to this VM (check A *and* AAAA), or :443 is blocked. The official VM docs call this out: if certs aren't obtained, the server couldn't be reached from the internet. Also confirm all three names are in the `automate` list of the *rendered* `deploy/caddy.generated.yaml` and re-run `deploy/check-env.sh`. |
+| TURN/TLS allocations fail (on any network) | TURN/TLS is advertised as `turns://turn.<DOMAIN>:443` — it only ever works if Caddy's L4 `turn.*` route terminates TLS on :443 and forwards to LiveKit's internal :5349 listener. Check, in order: rendered `livekit.generated.yaml` has `turn.external_tls: true` and `tls_port: 5349` (and no `cert_file`); rendered `caddy.generated.yaml` dials `127.0.0.1:5349` for the `turn.*` SNI with `proxy_protocol: v2` matching `turn.proxy_protocol: true`; `docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production logs livekit caddy` for TURN errors. Do **not** try to fix this by opening 5349 publicly — no client is ever told to use :5349. (An earlier revision of this stack made exactly that mistake: stock-Caddy HTTP site + direct :5349. TURN/TLS failed everywhere, not just behind strict firewalls.) |
+| Relay candidates fail while host/srflx work | The TURN relay range is blocked: the UDP range in the firewall must match `turn.relay_range_start/end` in the rendered LiveKit config (pinned 30000–32000 here; unpinned 1.14 defaults to 30000–40000). Open both ends in the cloud security group *and* host firewall. |
+| Clients connect to signaling but media never flows | UDP media range blocked: open `50000-60000/udp` (and `3478/udp` for TURN/UDP) in *both* the cloud security group and host firewall. `rtc.tcp_port` 7881/tcp is the TCP fallback, not a substitute for the UDP range. |
+| External clients see a wrong/unreachable server IP in candidates | `use_external_ip: true` relies on STUN discovery; on hosts where that fails, set `rtc.node_ip: <public IP>` and `use_external_ip: false` in `deploy/livekit.generated.yaml` and restart LiveKit (`docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production up -d livekit`). |
+| Firefox specifically fails TURN while Chrome works | PROXY-protocol pairing: without it, TURN reports Caddy's loopback address as the reflexive address, which Firefox rejects. Verify `proxy_protocol: v2` on the Caddy turn route *and* `turn.proxy_protocol: true` in LiveKit — they must be set together or neither. |
+| App container can't reach LiveKit API (`502` on join) but browsers can sign in | App→LiveKit calls use the public name; the `extra_hosts: livekit.${DOMAIN}:host-gateway` mapping in `docker-compose.yml` should route them via the host/Caddy. Confirm the mapping survived your `.env.production`/compose edits. |
+| `check-env.sh` fails / compose refuses to start | Re-run `deploy/check-env.sh` and fix every listed `file:line` (it covers `.env.production` as well as both rendered configs). Compose `${VAR:?}` errors likewise name the missing variable. Never substitute real values into the committed template files to silence it. |
 | Host-networking errors on macOS/Windows Docker Desktop | Expected: `network_mode: host` is Linux-only. Run this stack on the Linux VM only. |
 
-## 7. Deviations from the official generated pattern (read this)
+## 7. The official Layer-4 pattern (implemented) and remaining deltas
 
-The official generator (`livekit/generate`, VM docs) emits an **L4** Caddy
-(`livekit/caddyl4` image + `caddy.yaml`): one listener on `:443` routes by
-TLS SNI — `turn.*` → `localhost:5349`, `livekit.*` → `localhost:7880` — with
-Caddy terminating TLS for both names (`turn.external_tls: true` in
-`livekit.yaml`, so LiveKit itself needs no cert files), plus a `redis`
-service (host network, `redis:7-alpine`) for distributed/multi-node
-operation.
+This stack now implements the official generated shape directly (this
+section previously described it as a future "upgrade path" while shipping
+a stock-Caddy design whose TURN/TLS could not work — see the §6 TURN row):
 
-This stack deliberately differs in three documented ways:
+- `livekit/caddyl4` with YAML config owns host `:443`; a single Layer-4
+  server routes by TLS SNI and terminates TLS for each name:
+  `turn.* → 127.0.0.1:5349`, `livekit.* → 127.0.0.1:7880`, plus the added
+  `app.* → 127.0.0.1:3000` route (the generator has no app service).
+- LiveKit embedded TURN runs with `external_tls: true`: it listens
+  plaintext on its internal `tls_port` (5349, loopback-reached only) and
+  advertises `turns://turn.<DOMAIN>:443` to clients (binary-verified
+  literal, §1). No `cert_file`/`key_file`, no cert sharing into the
+  LiveKit container — certificate renewal is entirely Caddy's problem and
+  a renewed cert needs no LiveKit restart. (The previous design shared
+  Caddy's cert files into LiveKit, which additionally went stale because
+  LiveKit loads them once at startup.)
+- `proxy_protocol: v2` on the Caddy turn route paired with
+  `turn.proxy_protocol: true`, per the 1.14 `config-sample.yaml` guidance
+  for L4 terminators (real client address instead of loopback in TURN's
+  reflexive address).
 
-1. **Stock `caddy:2-alpine` + `Caddyfile` (L7) instead of `livekit/caddyl4`
-   (L4).** Reason: standard Caddy cannot route raw TURN/TLS by SNI, and
-   keeping the prescribed L7 file served the app and signaling with the
-   stock, widely-packaged image. Consequence: TURN/TLS is terminated by
-   LiveKit directly on `5349/tcp` using Caddy-provisioned cert files shared
-   via the `caddy_data` volume (`turn.cert_file`/`key_file`), so
-   `external_tls` stays unset. **Trade-off:** on networks that only permit
-   port 443, TURN/TLS on 5349 is unreachable (UDP media and 7881/tcp still
-   work where allowed). *Upgrade path to the official L4 shape:* swap the
-   `caddy` service to `image: livekit/caddyl4` with
-   `command: run --config /etc/caddy.yaml --adapter yaml` and
-   `network_mode: host`, add `caddy.yaml` SNI routes (`turn.*` → proxy
-   `localhost:5349`; `livekit.*` → proxy `localhost:7880`; `app.*` → proxy
-   the app), set `turn.external_tls: true` and remove `cert_file`/`key_file`
-   from the rendered config. Do that switch as its own reviewed change with
-   a live VM to test it on.
-2. **No redis service.** The generator includes redis and the deployment
+Remaining deliberate deltas from raw generator output:
+
+1. **No redis service.** The generator includes redis and the deployment
    docs recommend it for production — for multi-node/distributed setups.
    This is a single-node stack; LiveKit runs standalone without it.
    Adding redis later = one service + a `redis.address` block, no client
    changes.
-3. **An `app` service + `app.*` site** (the generator only routes
-   LiveKit/TURN/Ingress hosts). The app publishes no host ports; Caddy is
-   its only public entry.
-
-Everything else — image pins, `livekit.yaml` keys, host networking,
-port list, cert provisioning by Caddy — follows the official pages cited
-in §1.
+2. **Templates + `envsubst` renders** (`deploy/livekit.yaml`,
+   `deploy/caddy.yaml` → `*.generated.yaml`) instead of generator output
+   written once. Same keys/values; rendering keeps the committed files
+   secret-free and lets `check-env.sh` guard the result.
+3. **App published on loopback only** (`127.0.0.1:3000:3000`): host-net
+   Caddy dials `127.0.0.1:3000`, so the app needs no public port.
+4. **No HTTP app on :80 / no HTTP/3**: like the generated `caddy.yaml`,
+   this config has only the `:443` L4 listener; issuance/renewal uses
+   TLS-ALPN-01 on :443. Port 80 stays in the firewall table per the
+   official list.
 
 ## 8. Security & operations notes
 
-- **Secrets:** real values exist only in `deploy/.env` and
-  `livekit.generated.yaml` on the VM (both `chmod 600`, gitignored).
-  **Rotate** by generating a new pair, updating `.env`, re-rendering
-  (§4 step 4), and recreating the `app` and `livekit` services
-  (`docker compose up -d`); previously issued tokens/rooms die with the
-  old secret — acceptable for this app's 2 h token TTL. Never paste real
+- **Secrets:** real values exist only in `deploy/.env.production` and
+  `deploy/livekit.generated.yaml` on the VM (both `chmod 600`, gitignored;
+  `deploy/caddy.generated.yaml` holds only the public domain).
+  `deploy/check-env.sh` is the pre-`up` guard for all three files.
+  **Rotate** by generating a new pair, updating `.env.production`,
+  re-rendering (§4), re-running `check-env.sh`, and recreating the `app`
+  and `livekit` services; previously issued tokens/rooms die with the old
+  secret — acceptable for this app's 2 h token TTL. Never paste real
   secrets into git, issues, or chat.
 - **Fail-closed app config:** `server.js` refuses to start with a
   non-loopback `LIVEKIT_URL` unless *both* key and secret are set (no
-  silent dev-credential fallback) — see `docs/SECURITY.md`. A misconfigured
-  `deploy/.env` therefore fails loudly instead of serving with placeholder
-  credentials.
+  silent dev-credential fallback) — see `docs/SECURITY.md`. Combined with
+  `check-env.sh`, an unedited template env file fails loudly at two
+  independent gates instead of serving with placeholder credentials.
 - **State & backups:** rooms/PINs/chat are in-memory only (a restart drops
   live rooms — by design, see `docs/SECURITY.md`); there is nothing to
   back up except `caddy_data` (certificates — losing it means Caddy
   re-issues on next start, subject to ACME rate limits after repeated
-  fit-and-start cycles) and your `.env`. **Do not lose `.env` casually:**
-  regenerating the keypair invalidates tokens in flight.
+  fit-and-start cycles) and your `.env.production`. **Do not lose it
+  casually:** regenerating the keypair invalidates tokens in flight.
 - **SFU operator media access:** media is DTLS-SRTP encrypted per
   participant↔SFU hop, but the self-hosted SFU terminates it per hop — the
   VM operator can access media/chat in memory. This is inherent to this
   architecture (no E2EE in v0.1.0); see the honest encryption note in
   `README.md` / `docs/SECURITY.md`. TURN relay traffic is likewise visible
   to the TURN operator (here: also this VM).
+- **Client-IP visibility behind Caddy:** the app sees Caddy (loopback /
+  host gateway) as its TCP peer, so its per-IP token rate limits
+  effectively aggregate across clients rather than being strictly
+  per-client. (Media/signaling peer IPs at LiveKit are unaffected — TURN
+  uses PROXY protocol, §7.) Tightening this needs proxy-protocol/XFF
+  handling in `server.js`, out of scope for the deploy stack.
 - **Keep the host patched** (Docker, kernel, `livekit-server:v1.14.0`
   includes security fixes — check the release notes before bumping the
-  tag), and keep port **7880 closed** publicly (signaling/API only behind
-  Caddy). There is no TURN open relay: embedded TURN requires credentials
-  issued over an authenticated signaling connection.
+  tag), and keep ports **7880 and 5349 closed** publicly (signaling and
+  the internal TURN listen port live behind Caddy). There is no TURN open
+  relay: embedded TURN requires credentials issued over an authenticated
+  signaling connection.

@@ -128,13 +128,21 @@ counters used instead of directly readable `bytesReceived`).
 ## Production deployment
 
 Deployment-ready Docker + HTTPS configs live in `deploy/` (`Dockerfile`,
-Compose stack, LiveKit + Caddy configs) with the full runbook in
+Compose stack, LiveKit + Layer-4 Caddy configs) with the full runbook in
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md): a single Linux VM with a public
 IP serving the app over HTTPS, LiveKit signaling over `wss://`, and media
-via LiveKit's embedded TURN. **Not yet deployed anywhere public** — a live
-deployment still needs your own VM + domain (three DNS records, firewall
-ports, real secrets in a VM-local `deploy/.env`); the local quick start
-above remains the supported demo path until that checklist is run.
+via LiveKit's embedded TURN (TLS terminated by Caddy on :443). **Not yet
+deployed anywhere public** — a live deployment still needs your own VM +
+domain (three DNS records, firewall ports, real secrets in a VM-local
+`deploy/.env.production`); the local quick start above remains the
+supported demo path until that checklist is run. From the repo root:
+
+```bash
+cp deploy/.env.production.example deploy/.env.production   # edit DOMAIN + fresh secrets; chmod 600 it
+# render deploy/livekit.generated.yaml + deploy/caddy.generated.yaml (docs/DEPLOYMENT.md §4), then:
+deploy/check-env.sh   # must print OK (no placeholders in .env.production or rendered configs)
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production up -d --build
+```
 
 ## Architecture (summary)
 
