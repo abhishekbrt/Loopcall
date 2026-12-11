@@ -15,6 +15,19 @@
 //   addInitScript that returns canvas.captureStream(10). The Share UI,
 //   publish path, remote tile and stop path are all real app/LiveKit code.
 //
+//   Stage-8 effects checks run in two segments because the flow forces it:
+//   lobby checks (solid keying + raw-source sample, grayscale, mid-band
+//   feather) run after Alice's lobby Enable and BEFORE her Join, so she
+//   joins with the solid background still on; the remote/mid-call checks
+//   (join-with-effect on Bob's tile, sepia toggle, toggle-off-restores-raw)
+//   run after the Stage-3 checks and BEFORE the mute/leave finale, so
+//   leave remains the last call-state check. Alice's camera is STUBBED
+//   (see the camera stub below): getUserMedia video is replaced by a
+//   canvas.captureStream(30) known scene while the microphone track still
+//   comes from the real (fake-device) audio call. Bob's camera is NOT
+//   stubbed (keeps the proven fake-device path). Pixel checks draw the
+//   relevant <video> frame to a 2d canvas and poll with bounded waits.
+//
 // The harness owns both servers it starts (LiveKit dev binary + the app on
 // PORT=3001) and kills them by tracked PID only -- never a broad pkill.
 // Port 3000 belongs to an unrelated app and is only checked for liveness.
@@ -31,6 +44,10 @@
 //              mic indicator is .mic-indicator with data-muted true/false
 //              and aria-label "Microphone muted"/"Microphone on"
 //   - controls: #btn-mic (aria-pressed=true once muted), #btn-leave
+//   - effects panel: #fx-filter / #fx-bg / #fx-key / #fx-bgcolor controls
+//     and #fx-sample in #effects-panel (lobby slot #effects-lobby-slot;
+//     in call the panel moves to #effects-dock, opened via #btn-effects).
+//     Raw camera for sampling/processing is the hidden #fx-source video.
 //   - the LiveKit Room object is module-scoped in app.js (not on window),
 //     so RTCRtpReceiver "bytesReceived" stats are not reachable from the
 //     page. The stats check therefore falls back to DOM evidence that
@@ -40,7 +57,7 @@
 //     by the check itself rather than silently claiming raw byte counts.
 
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdirSync, existsSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import path from 'node:path';
@@ -51,6 +68,17 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BASE = 'http://localhost:3001';
 const APP_PORT = 3001;
 const LIVEKIT_PORTS_TCP = [7880, 7881];
+const LIVEKIT_UDP_PORT = 7882;
+// Alt-port run support: null in the committed harness = LiveKit --dev on
+// the default ports above (7880/7881/7882) with server.js loopback
+// defaults. The /tmp copy used while the demo occupies :3001/:7880 remaps
+// ONLY the port/config constants in this block (BASE/APP_PORT,
+// LIVEKIT_PORTS_TCP, LIVEKIT_UDP_PORT, LIVEKIT_CONFIG_PATH) to
+// 3002/7883/7884/7885 + a config-file path; the boot code below then
+// mirrors test/perf.mjs (alt config file, LIVEKIT_URL/API env for the
+// app). Committed-vs-copy diff is exactly those constant lines, so a
+// reviewer can remap-check by substituting them back.
+const LIVEKIT_CONFIG_PATH = null;
 const CHROME = '/opt/devbox-tools/remote-browser/current/chrome-linux64/chrome';
 const SPIKE_LIVEKIT = '/tmp/loopcall-spike/tools/livekit-server';
 const SHOTS_DIR = '/tmp/loopcall-s3qa-shots';
@@ -291,6 +319,81 @@ const SHARE_PILL_PROBE = () => {
   };
 };
 
+// ---- Stage-8 pixel probe ------------------------------------------------
+// Alice's stubbed camera scene (640x480): solid green (0,255,0) background,
+// orange (255,119,0) filled circle centred (320,240) r=60, mid-band patch
+// rgb(0,180,60) rect x440..560 y180..300 (centre (500,240)), plus a small
+// moving box along y=400 (keeps captureStream(30) producing frames; clear
+// of every sampled point and of the sampler's 16px corner patches).
+// Relative sample points: corner (0.05,0.05), centre (0.5,0.5),
+// patch (500/640, 240/480) = FX_PATCH_REL.
+const FX_PATCH_REL = [0.78125, 0.5];
+
+const PIXEL_PROBE = (spec) => {
+  // spec: { id: 'lobby-preview', points } | { tile: 'Alice', points }
+  let video = null;
+  if (spec.id) {
+    video = document.querySelector('#' + spec.id);
+  } else if (spec.tile) {
+    const tiles = [...document.querySelectorAll('#video-grid .tile')];
+    const tile = tiles.find((t) => (t.querySelector('.tile-name')?.textContent || '').includes(spec.tile));
+    video = tile?.querySelector('video') || null;
+  }
+  if (!video || !video.videoWidth || !video.videoHeight) {
+    return {
+      present: !!video,
+      readyState: video?.readyState ?? -1,
+      videoWidth: video?.videoWidth ?? 0,
+      videoHeight: video?.videoHeight ?? 0,
+      pixels: null,
+    };
+  }
+  const w = video.videoWidth;
+  const h = video.videoHeight;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  // Draws the decoded frame itself: CSS mirroring/tile layout do not apply.
+  ctx.drawImage(video, 0, 0, w, h);
+  const pixels = spec.points.map(([rx, ry]) => {
+    const x = Math.max(0, Math.min(w - 1, Math.floor(rx * w)));
+    const y = Math.max(0, Math.min(h - 1, Math.floor(ry * h)));
+    const d = ctx.getImageData(x, y, 1, 1).data;
+    return [d[0], d[1], d[2]];
+  });
+  return { present: true, readyState: video.readyState, videoWidth: w, videoHeight: h, pixels };
+};
+
+const fxWithin = (px, target, tol) => !!px && px.every((v, i) => Math.abs(v - target[i]) <= tol);
+const fxRgbStr = (px) => (px ? `(${px[0]},${px[1]},${px[2]})` : '(none)');
+const fxHexToRgb = (hex) => {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+};
+
+async function samplePixels(page, spec) {
+  try { return await page.evaluate(PIXEL_PROBE, spec); } catch { return null; }
+}
+
+async function pollPixels(page, spec, predicate, timeoutMs, intervalMs = 200) {
+  return waitFor('fx-pixels', async () => {
+    const s = await samplePixels(page, spec);
+    return s?.pixels && predicate(s) ? s : null;
+  }, timeoutMs, intervalMs);
+}
+
+async function setFxSelect(page, selector, value) {
+  await page.evaluate(([sel, val]) => {
+    const el = document.querySelector(sel);
+    if (!el) throw new Error('missing ' + sel);
+    el.value = val;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }, [selector, value]);
+}
+
 // LiveKit Room is module-scoped in app.js; probe anything reachable and be
 // honest about what is not.
 async function probeStatsReachability(page) {
@@ -320,9 +423,9 @@ try {
   // kill a foreign process).
   const preBusy = [];
   for (const p of [...LIVEKIT_PORTS_TCP, APP_PORT]) if (await tcpOpen(p)) preBusy.push(`tcp:${p}`);
-  if (!(await udpBindable(7882))) preBusy.push('udp:7882');
+  if (!(await udpBindable(LIVEKIT_UDP_PORT))) preBusy.push(`udp:${LIVEKIT_UDP_PORT}`);
   if (!check('ports-free-before-start', preBusy.length === 0,
-    preBusy.length ? `already busy: ${preBusy.join(', ')} (refusing to touch foreign processes)` : '7880/7881/7882/3001 free')) {
+    preBusy.length ? `already busy: ${preBusy.join(', ')} (refusing to touch foreign processes)` : `${LIVEKIT_PORTS_TCP[0]}/${LIVEKIT_PORTS_TCP[1]}/${LIVEKIT_UDP_PORT}/${APP_PORT} free`)) {
     throw new Error('precondition: port busy');
   }
 
@@ -333,17 +436,46 @@ try {
     execFileSync('bash', [path.join(ROOT, 'scripts/setup-livekit.sh')], { cwd: ROOT, stdio: 'inherit' });
     livekitBin = path.join(ROOT, 'tools/livekit-server');
   }
-  const livekit = spawnTracked('livekit', livekitBin, ['--dev'], { cwd: ROOT });
-  console.log(`livekit pid=${livekit.pid} bin=${livekitBin}`);
-  const lkUp = await waitFor('livekit-7880', () => tcpOpen(LIVEKIT_PORTS_TCP[0], 300), 15_000, 250);
-  if (!check('livekit-start', lkUp.ok, `pid=${livekit.pid} port7880 open=${lkUp.ok} in ${lkUp.ms}ms`)) {
-    throw new Error('livekit did not open 7880');
+  // Committed default: LiveKit --dev on 7880/7881/7882. When
+  // LIVEKIT_CONFIG_PATH is remapped (alt-port /tmp copy only), mirror
+  // test/perf.mjs: write a config copy on the alt ports, spawn with it.
+  let livekitArgs = ['--dev'];
+  if (LIVEKIT_CONFIG_PATH) {
+    writeFileSync(LIVEKIT_CONFIG_PATH, [
+      `port: ${LIVEKIT_PORTS_TCP[0]}`,
+      'log_level: info',
+      'rtc:',
+      `  tcp_port: ${LIVEKIT_PORTS_TCP[1]}`,
+      `  udp_port: ${LIVEKIT_UDP_PORT}`,
+      '  use_external_ip: false',
+      'keys:',
+      '  devkey: secret',
+      '',
+    ].join('\n'));
+    livekitArgs = ['--config', LIVEKIT_CONFIG_PATH, '--node-ip', '127.0.0.1'];
+  }
+  const livekit = spawnTracked('livekit', livekitBin, livekitArgs, { cwd: ROOT });
+  console.log(`livekit pid=${livekit.pid} bin=${livekitBin} args=${livekitArgs.join(' ')}`);
+  const lkUp = await waitFor(`livekit-${LIVEKIT_PORTS_TCP[0]}`, () => tcpOpen(LIVEKIT_PORTS_TCP[0], 300), 15_000, 250);
+  if (!check('livekit-start', lkUp.ok, `pid=${livekit.pid} port${LIVEKIT_PORTS_TCP[0]} open=${lkUp.ok} in ${lkUp.ms}ms`)) {
+    throw new Error(`livekit did not open ${LIVEKIT_PORTS_TCP[0]}`);
   }
 
   // App server on 3001.
   const app = spawnTracked('app', process.execPath, [path.join(ROOT, 'server.js')], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(APP_PORT) },
+    env: {
+      ...process.env,
+      PORT: String(APP_PORT),
+      // Alt-port copy only (mirrors test/perf.mjs): point the app at the
+      // alt LiveKit signaling port. Committed default keeps server.js
+      // loopback defaults (ws://localhost:7880, devkey/secret fallback).
+      ...(LIVEKIT_CONFIG_PATH ? {
+        LIVEKIT_URL: `ws://localhost:${LIVEKIT_PORTS_TCP[0]}`,
+        LIVEKIT_API_KEY: 'devkey',
+        LIVEKIT_API_SECRET: 'secret',
+      } : {}),
+    },
   });
   console.log(`app pid=${app.pid} PORT=${APP_PORT}`);
   const health = await waitFor('app-health', async () => (await httpStatus(`${BASE}/health`)) === 200, 15_000, 250);
@@ -407,6 +539,63 @@ try {
     try { navigator.mediaDevices.getDisplayMedia = stub; }
     catch { Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, writable: true, value: stub }); }
   });
+  // Stage-8 camera STUB for Alice only (Bob keeps the fake-device camera):
+  // getUserMedia video requests are answered with canvas.captureStream(30)
+  // painting the known scene described at PIXEL_PROBE (green background,
+  // orange centre circle, rgb(0,180,60) mid-band patch, moving box clear
+  // of all sample points); the microphone track still comes from the real
+  // (fake-device) getUserMedia audio call, so the mute check stays real.
+  // Separate from the getDisplayMedia screen stub above (untouched) and
+  // installed before Alice's first navigation, hence before her lobby
+  // Enable click. video:false requests pass through to the original.
+  await alice.ctx.addInitScript(() => {
+    window.__loopcall_stage8_camera_stub = true;
+    const mediaDevices = navigator.mediaDevices;
+    const originalGetUserMedia = mediaDevices.getUserMedia?.bind(mediaDevices);
+    if (!originalGetUserMedia) return;
+    const stubGetUserMedia = async (constraints) => {
+      const wantsVideo = !!(constraints && constraints.video);
+      const wantsAudio = !!(constraints && constraints.audio);
+      if (!wantsVideo) return originalGetUserMedia(constraints);
+      let audioTracks = [];
+      if (wantsAudio) {
+        try {
+          const audioStream = await originalGetUserMedia({ video: false, audio: constraints.audio });
+          audioTracks = audioStream.getAudioTracks();
+        } catch { audioTracks = []; /* scene still returned; a dead mic would surface in the real mute check */ }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      const g = canvas.getContext('2d');
+      let frame = 0;
+      const paint = () => {
+        frame += 1;
+        g.fillStyle = 'rgb(0,255,0)';
+        g.fillRect(0, 0, 640, 480);
+        g.fillStyle = 'rgb(0,180,60)';
+        g.fillRect(440, 180, 120, 120);
+        g.fillStyle = 'rgb(255,119,0)';
+        g.beginPath();
+        g.arc(320, 240, 60, 0, Math.PI * 2);
+        g.fill();
+        const bx = 40 + ((frame * 4) % 480);
+        g.fillStyle = 'rgb(255,255,255)';
+        g.fillRect(bx, 400, 16, 12);
+      };
+      paint();
+      const stream = canvas.captureStream(30);
+      const timer = setInterval(paint, 33);
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        try { videoTrack.contentHint = 'detail'; } catch { /* unsupported */ }
+        videoTrack.addEventListener('ended', () => clearInterval(timer), { once: true });
+      }
+      return new MediaStream([...audioTracks, ...stream.getVideoTracks()]);
+    };
+    try { mediaDevices.getUserMedia = stubGetUserMedia; }
+    catch { Object.defineProperty(mediaDevices, 'getUserMedia', { configurable: true, writable: true, value: stubGetUserMedia }); }
+  });
 
   await alicePage.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
   await alicePage.locator('#view-landing').waitFor({ state: 'visible' });
@@ -432,6 +621,96 @@ try {
   if (!check('alice-lobby-enable-media', alicePreview.ok,
     alicePreview.ok ? `preview ${alicePreview.value.preview.videoWidth}x${alicePreview.value.preview.videoHeight} readyState=${alicePreview.value.preview.readyState}` : 'lobby preview never became live')) {
     throw new Error('alice enable media failed');
+  }
+
+  // ---- Stage-8 fx (lobby): solid keying + raw-source sample, grayscale,
+  // mid-band feather. Alice joins right after this segment with the solid
+  // background still on (fx-join-with-effect-remote proves it on Bob).
+  {
+    let fxSolidDone = false;
+    let fxGrayDone = false;
+    let fxMidDone = false;
+    try {
+      // (1) Solid keying on the lobby preview, then Sample-my-background
+      // with the effect already ON (stronger order): the sampler reads the
+      // RAW hidden #fx-source corners, so #fx-key must return to green even
+      // though the displayed preview corner is already solid blue. A
+      // sentinel key value (set without dispatching 'input', so live
+      // keying is undisturbed) stops the default #00ff00 passing unsampled.
+      await setFxSelect(alicePage, '#fx-bg', 'solid');
+      const solidSpec = { id: 'lobby-preview', points: [[0.05, 0.05], [0.5, 0.5]] };
+      const solidWait = await pollPixels(alicePage, solidSpec,
+        (s) => fxWithin(s.pixels[0], [59, 130, 246], 12) && fxWithin(s.pixels[1], [255, 119, 0], 20), 5_000);
+      await alicePage.evaluate(() => { const el = document.querySelector('#fx-key'); if (el) el.value = '#123456'; }).catch(() => { /* noop */ });
+      await alicePage.click('#fx-sample');
+      const keyWait = await waitFor('fx-key-sampled', async () => {
+        const v = await alicePage.evaluate(() => document.querySelector('#fx-key')?.value ?? null).catch(() => null);
+        const rgb = fxHexToRgb(v);
+        return rgb && v !== '#123456' && rgb[1] >= 200 && rgb[0] <= 60 && rgb[2] <= 60 ? { value: v, rgb } : null;
+      }, 3_000, 100);
+      fxSolidDone = true;
+      const solidPx = solidWait.value?.pixels || (await samplePixels(alicePage, solidSpec))?.pixels;
+      const finalKeyVal = await alicePage.evaluate(() => document.querySelector('#fx-key')?.value ?? null).catch(() => null);
+      const camStub = await alicePage.evaluate(() => window.__loopcall_stage8_camera_stub === true).catch(() => false);
+      check('fx-lobby-solid-keying', solidWait.ok && keyWait.ok && camStub === true,
+        `camera STUBBED canvas scene (mic real)=${camStub}; corner=${fxRgbStr(solidPx?.[0])} expected (59,130,246)+-12; centre=${fxRgbStr(solidPx?.[1])} expected (255,119,0)+-20 (observed in ${solidWait.ms}ms); #fx-key after Sample-my-background with effect ON=${keyWait.value?.value ?? finalKeyVal ?? '(none)'} rgb=${fxRgbStr(keyWait.value?.rgb)} expected #00ff00-ish (R<=60,G>=200,B<=60) from RAW source corners (sentinel was #123456)`);
+
+      // (2) Grayscale with bg off: centre keeps orange luminance, loses saturation.
+      await setFxSelect(alicePage, '#fx-bg', 'none');
+      await setFxSelect(alicePage, '#fx-filter', 'grayscale');
+      const graySpec = { id: 'lobby-preview', points: [[0.5, 0.5]] };
+      const grayWait = await pollPixels(alicePage, graySpec, (s) => {
+        const c = s.pixels[0];
+        const sat = Math.max(...c) - Math.min(...c);
+        const lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        return sat <= 3 && Math.abs(lum - 139) <= 20;
+      }, 5_000);
+      fxGrayDone = true;
+      const grayPx = grayWait.value?.pixels?.[0] || (await samplePixels(alicePage, graySpec))?.pixels?.[0];
+      const graySat = grayPx ? Math.max(...grayPx) - Math.min(...grayPx) : null;
+      const grayLum = grayPx ? Math.round(0.2126 * grayPx[0] + 0.7152 * grayPx[1] + 0.0722 * grayPx[2]) : null;
+      check('fx-lobby-grayscale', grayWait.ok,
+        `bg none then filter grayscale; centre=${fxRgbStr(grayPx)} saturation(max-min)=${graySat} (<=3); Rec709 luminance=${grayLum} expected ~139+-20 for orange (255,119,0); observed in ${grayWait.ms}ms`);
+
+      // (3) Mid-band feather, with solid bg back on. First measure the
+      // patch as decoded raw (filter off, bg still none) and read the
+      // sampled key back, so the expected blend uses the actual colours
+      // the processor sees: dist(key,patch) in the 60..110 feather band,
+      // mix=(110-dist)/50 toward the bg colour.
+      // REGRESSION test for the inverted-blend bug: the mix must grow
+      // toward the KEY colour (more bg closer to the key). An inverted
+      // mix would put ~72% bg on this patch instead of ~28% and land far
+      // outside the +-25 tolerance, so this fails loudly if it flips.
+      await setFxSelect(alicePage, '#fx-filter', 'none');
+      const rawSpec = { id: 'lobby-preview', points: [[0.05, 0.05], FX_PATCH_REL] };
+      const rawWait = await pollPixels(alicePage, rawSpec, (s) => {
+        const [r, g] = s.pixels[0];
+        return g > 150 && g > r + 50;
+      }, 5_000);
+      const rawPx = rawWait.value?.pixels || (await samplePixels(alicePage, rawSpec))?.pixels;
+      const measuredPatch = rawPx?.[1] || [0, 180, 60];
+      const keyHex = await alicePage.evaluate(() => document.querySelector('#fx-key')?.value ?? null).catch(() => null);
+      const keyRgb = fxHexToRgb(keyHex) || [0, 255, 0];
+      const patchDist = Math.hypot(measuredPatch[0] - keyRgb[0], measuredPatch[1] - keyRgb[1], measuredPatch[2] - keyRgb[2]);
+      const mix = Math.max(0, Math.min(1, (110 - patchDist) / (110 - 60)));
+      const expectedPatch = [59, 130, 246].map((bgc, i) => Math.round(bgc * mix + measuredPatch[i] * (1 - mix)));
+      await setFxSelect(alicePage, '#fx-bg', 'solid');
+      const patchSpec = { id: 'lobby-preview', points: [FX_PATCH_REL] };
+      const midWait = await pollPixels(alicePage, patchSpec, (s) => fxWithin(s.pixels[0], expectedPatch, 25), 5_000);
+      fxMidDone = true;
+      const midPx = midWait.value?.pixels?.[0] || (await samplePixels(alicePage, patchSpec))?.pixels?.[0];
+      check('fx-midband-blend', rawWait.ok && midWait.ok,
+        `REGRESSION inverted-blend; patch raw=${fxRgbStr(measuredPatch)} (nominal (0,180,60)), key=${fxRgbStr(keyRgb)} (${keyHex}), dist=${patchDist.toFixed(1)} in feather band 60..110, bg mix=(110-dist)/50=${mix.toFixed(2)} (nominal key (0,255,0): dist~96 mix~0.28 expected ~(17,166,112)); expected=${fxRgbStr(expectedPatch)}; sampled with solid on=${fxRgbStr(midPx)} within +-25/channel (observed in ${midWait.ms}ms; raw settled first=${rawWait.ok})`);
+    } catch (err) {
+      // Best effort: leave Alice solid-keyed for the Join below.
+      try {
+        await setFxSelect(alicePage, '#fx-filter', 'none');
+        await setFxSelect(alicePage, '#fx-bg', 'solid');
+      } catch { /* noop */ }
+      if (!fxSolidDone) check('fx-lobby-solid-keying', false, `camera STUBBED canvas scene; exception: ${err.message}`);
+      if (!fxGrayDone) check('fx-lobby-grayscale', false, `exception: ${err.message}`);
+      if (!fxMidDone) check('fx-midband-blend', false, `exception: ${err.message}`);
+    }
   }
 
   aliceJoinAt = performance.now();
@@ -744,6 +1023,65 @@ try {
     check('stage3-stats-remote-resolution-fps', false, `exception: ${err.message}`);
   }
 
+  // ---- Stage-8 fx (in-call): join-with-effect remote, sepia, restore ----
+  // Runs after the Stage-3 checks and BEFORE mute/leave, so leave stays
+  // last. Alice has had solid bg on since the lobby segment above.
+  {
+    let fxJoinDone = false;
+    let fxSepiaDone = false;
+    let fxRawDone = false;
+    try {
+      // (4) Bob's view of Alice, who joined with solid-blue still on.
+      const joinFxSpec = { tile: 'Alice', points: [[0.05, 0.05], [0.5, 0.5]] };
+      const joinFxWait = await pollPixels(bobPage, joinFxSpec,
+        (s) => fxWithin(s.pixels[0], [59, 130, 246], 30) && fxWithin(s.pixels[1], [255, 119, 0], 30), 10_000);
+      fxJoinDone = true;
+      const joinFxPx = joinFxWait.value?.pixels || (await samplePixels(bobPage, joinFxSpec))?.pixels;
+      check('fx-join-with-effect-remote', joinFxWait.ok,
+        `Bob's Alice tile corner=${fxRgbStr(joinFxPx?.[0])} expected (59,130,246)+-30; centre=${fxRgbStr(joinFxPx?.[1])} expected (255,119,0)+-30 (codec tolerance; Alice joined with solid bg on); observed in ${joinFxWait.ms}ms; tile=${joinFxWait.value?.videoWidth ?? '?'}x${joinFxWait.value?.videoHeight ?? '?'}`);
+
+      // (5) Mid-call sepia via the call UI (#btn-effects opens the docked
+      // panel). B>=50 distinguishes sepia'd orange (~113) from raw orange
+      // (B~0), which would otherwise satisfy R>G>B / R-B>=40 immediately.
+      await alicePage.click('#btn-effects');
+      await setFxSelect(alicePage, '#fx-filter', 'sepia');
+      const sepiaSpec = { tile: 'Alice', points: [[0.5, 0.5]] };
+      const sepiaWait = await pollPixels(bobPage, sepiaSpec, (s) => {
+        const [r, g, b] = s.pixels[0];
+        return r > g && g > b && (r - b) >= 40 && b >= 50;
+      }, 10_000);
+      fxSepiaDone = true;
+      const sepiaPx = sepiaWait.value?.pixels?.[0] || (await samplePixels(bobPage, sepiaSpec))?.pixels?.[0];
+      check('fx-midcall-sepia-toggle', sepiaWait.ok,
+        `Alice set filter=sepia via call UI; Bob remote Alice centre=${fxRgbStr(sepiaPx)} expected R>G>B with R-B>=40 and B>=50 (sepia-ish; raw orange B~0 ruled out); observed in ${sepiaWait.ms}ms`);
+
+      // (6) Toggle everything off: Bob's corner must come back raw green.
+      await setFxSelect(alicePage, '#fx-filter', 'none');
+      await setFxSelect(alicePage, '#fx-bg', 'none');
+      const rawCornerSpec = { tile: 'Alice', points: [[0.05, 0.05]] };
+      const rawWait = await pollPixels(bobPage, rawCornerSpec, (s) => {
+        const [r, g] = s.pixels[0];
+        return g > 150 && g > r + 50;
+      }, 10_000);
+      fxRawDone = true;
+      const rawCornerPx = rawWait.value?.pixels?.[0] || (await samplePixels(bobPage, rawCornerSpec))?.pixels?.[0];
+      check('fx-toggle-off-restores-raw', rawWait.ok,
+        `Alice set filter=none + bg=none; Bob remote Alice corner=${fxRgbStr(rawCornerPx)} expected green-dominant raw G>150 and G>R+50 (raw corner ~(0,255,0) pre-codec); observed in ${rawWait.ms}ms`);
+      // Close the effects panel again so the mute/leave finale runs in the
+      // same UI state as before Stage-8. Best effort only.
+      const fxPressed = await alicePage.evaluate(() => document.querySelector('#btn-effects')?.getAttribute('aria-pressed')).catch(() => null);
+      if (fxPressed === 'true') await alicePage.click('#btn-effects').catch(() => { /* noop */ });
+    } catch (err) {
+      try {
+        await setFxSelect(alicePage, '#fx-filter', 'none');
+        await setFxSelect(alicePage, '#fx-bg', 'none');
+      } catch { /* noop */ }
+      if (!fxJoinDone) check('fx-join-with-effect-remote', false, `exception: ${err.message}`);
+      if (!fxSepiaDone) check('fx-midcall-sepia-toggle', false, `exception: ${err.message}`);
+      if (!fxRawDone) check('fx-toggle-off-restores-raw', false, `exception: ${err.message}`);
+    }
+  }
+
   // ---- Alice mutes -> Bob's Alice tile must show muted within 5s ----
   const preMute = await waitFor('bob-alice-unmuted', async () => {
     const p = await bobPage.evaluate(REMOTE_PROBE, 'Alice').catch(() => null);
@@ -790,8 +1128,8 @@ try {
     const w = await waitFor(`port-${p}-free`, async () => !(await tcpOpen(p, 300)), 5_000, 250);
     portChecks.push(`tcp:${p}=${w.ok ? 'free' : 'STILL OPEN'}`);
   }
-  const udpFree = await waitFor('udp-7882-free', () => udpBindable(7882), 5_000, 250);
-  portChecks.push(`udp:7882=${udpFree.ok ? 'free' : 'STILL BOUND'}`);
+  const udpFree = await waitFor(`udp-${LIVEKIT_UDP_PORT}-free`, () => udpBindable(LIVEKIT_UDP_PORT), 5_000, 250);
+  portChecks.push(`udp:${LIVEKIT_UDP_PORT}=${udpFree.ok ? 'free' : 'STILL BOUND'}`);
   const p3000 = await tcpOpen(3000, 1000);
   portChecks.push(`tcp:3000(unrelated)=${p3000 ? 'still up' : 'DOWN'}`);
   check('cleanup-ports', portChecks.every((s) => !s.includes('STILL') && !s.includes('DOWN')),
