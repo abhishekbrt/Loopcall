@@ -843,6 +843,7 @@ function syncControls() {
   els.btnCamera.querySelector('.control-text').textContent = camOn ? 'Camera off' : 'Camera on';
   syncShareControls();
   syncHandControls();
+  syncEffectsControls();
 }
 
 els.btnMic.addEventListener('click', async () => {
@@ -864,6 +865,11 @@ els.btnCamera.addEventListener('click', async () => {
   const next = !localCameraEnabled();
   try {
     await lp.setCameraEnabled(next);
+    if (next && fxIsActive()) {
+      // Enabling the camera with an effect selected publishes processed video.
+      await applyFxWithFallback(fxCloneSettings(fxState.appliedSettings));
+    }
+    if (!next) stopFxLoop(); // keep the processed track instance for a quick re-enable
     syncControls();
     updateLocalPip();
     announce(next ? 'Camera on.' : 'Camera off.');
@@ -1209,6 +1215,7 @@ function resetCallStage3Ui() {
   if (els.btnChat) { els.btnChat.setAttribute('aria-pressed', 'false'); els.btnChat.setAttribute('aria-expanded', 'false'); }
   if (els.btnReact) { els.btnReact.setAttribute('aria-pressed', 'false'); els.btnReact.setAttribute('aria-expanded', 'false'); }
   if (els.btnStats) { els.btnStats.setAttribute('aria-pressed', 'false'); els.btnStats.setAttribute('aria-expanded', 'false'); }
+  resetFxUiForLeave(); // Stage-8: stop engine, reset selects, panel back to lobby
 }
 
 // ---- Stage-3 control wiring ----
@@ -1838,9 +1845,30 @@ async function publishLocalTracks(room, lk) {
           if (state.audioOnly) {
             // Don’t leave the camera running when joining audio-only.
             try { track.stop(); } catch { /* already stopped */ }
+            stopFxLoop(); // Stage-8: nothing to process without a camera; effect re-applies if camera is turned on in-call
             continue;
           }
+          if (fxIsActive()) {
+            // Stage-8: publish the processed canvas track instead of the raw
+            // preview track (the raw track feeds the hidden source video).
+            // Inner try/catch so a processed-publish failure falls back to
+            // raw below instead of the outer catch stopping the source track.
+            let publishedProcessed = false;
+            try {
+              startFxLoop(track);
+              if (fxState.processedTrack && fxState.processedTrack.readyState === 'live') {
+                await lp.publishTrack(fxState.processedTrack, { source: Track.Source.Camera });
+                fxState.publishedProcessed = true;
+                publishedProcessed = true;
+              }
+            } catch (err) {
+              console.warn('LoopCall: publishing processed video track failed', err && err.name);
+            }
+            if (publishedProcessed) continue;
+          }
           await lp.publishTrack(track, { source: Track.Source.Camera });
+          fxState.sourceTrack = track;
+          ensureFxSource(track); // Stage-8: remember the raw track so effects can be enabled mid-call
         } else if (track.kind === 'audio') {
           await lp.publishTrack(track, { source: Track.Source.Microphone });
         }
@@ -1863,6 +1891,12 @@ async function publishLocalTracks(room, lk) {
   } else {
     try { await lp.setCameraEnabled(true); } catch { /* degrade to audio-only */ }
     try { await lp.setMicrophoneEnabled(true); } catch { /* join listen-only */ }
+  }
+  // Stage-8: if an effect is selected and the camera ended up published raw
+  // (fresh getUserMedia via setCameraEnabled above, or a processed-publish
+  // fallback), swap the sender to the processed track now.
+  if (!state.audioOnly && fxIsActive() && localCameraEnabled()) {
+    await applyFxWithFallback(fxCloneSettings(fxState.appliedSettings));
   }
 }
 
@@ -1947,6 +1981,9 @@ async function connectToRoom(url, token, lk) {
 
   await publishLocalTracks(room, lk);
   if (state.room !== room) return;
+  moveEffectsPanelToCall(); // Stage-8: single panel node now lives in the call dock (closed until toggled)
+  setEffectsOpen(false);
+  syncEffectsControls();
 
   // Reconcile participants/tracks that arrived during connect (idempotent).
   room.remoteParticipants.forEach((p) => {
@@ -2109,6 +2146,7 @@ window.addEventListener('beforeunload', () => {
     });
   }
   stopStreamTracks(state.previewStream);
+  teardownProcessedTrack(); // Stage-8: cancel rAF + stop the canvas track (raw preview tracks stopped above)
 });
 
 // Copy-invite buttons (lobby + call header).
