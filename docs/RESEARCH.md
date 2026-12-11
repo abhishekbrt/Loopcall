@@ -33,23 +33,29 @@ KBs (browser join KB0059553, free-tier limit KB0067966), Whereby/Daily docs.
 
 ### Mesh numbers (why mesh is fallback, not choice, if LiveKit works)
 
-At 720p30 ≈1.5 Mbps + audio 0.05 Mbps per stream: per-peer upload =
-(n−1)×1.55 Mbps → 4 peers 4.65, 6 peers 7.75, 8 peers 10.85 Mbps; mesh dies on
-uplink first. SFU publisher uplink is flat ≈2.36 Mbps (simulcast h720 1.7 +
-h360 0.45 + h180 0.16 + audio, less with dynacast) — SFU wins from n=3.
-AdaptiveStream example: 25 peers ~45 → ~4 Mbps subscriber download.
+At 720p30 ≈1.5 Mbps (mesh planning figure, excl. overhead) + audio 0.05 Mbps
+per stream: per-peer upload = (n−1)×1.55 Mbps → 4 peers 4.65, 6 peers 7.75,
+8 peers 10.85 Mbps; mesh dies on uplink first. SFU figures use LiveKit's
+preset ladder **including overhead** (h720 1.7 Mbps for nominally the same
+720p30) — different sources/targets, hence 1.5 vs 1.7 at the top layer.
+Publisher uplink flat ≈2.36 Mbps (h720 1.7 + h360 0.45 + h180 0.16 + audio,
+less with dynacast) — SFU wins from n=3. AdaptiveStream example: 25 peers
+subscriber download drops from ~45 Mbps (unadapted) to ~4 Mbps (adapted).
 
 ### If LiveKit passes → PROTOCOL v0.2 deltas
 
-- `join/create/signal` WS messages deleted; `POST /token {roomId,name,pin?}`
-  → `{url, token, identity}`; room auto-created on first join; roomId still
-  from `/r/:roomId` (client-generated random id on Create).
+- `join/create/signal` WS messages deleted. **Adopted room-id model:
+  server-minted only** — `POST /token {name,pin?}` (create) returns
+  `{roomId,url,token,identity}` with a fresh crypto 12-char id; join uses
+  `POST /token {roomId,name,pin?}` against that id. Client-chosen vanity ids
+  rejected, preserving the ~62-bit entropy invariant (PROTOCOL v0.2).
 - Chat/reactions/hand via reliable `publishData` topic `loopcall`. **No chat
   history replay** (data packets aren't buffered) — v1 accepts this.
 - Presence/media-state/hand derive from track publications + attributes.
 - Copy change: SFU terminates DTLS-SRTP per hop — server *can* access media.
   Never claim "server never sees media" on this path. E2EE is post-MVP.
-- Soft peer cap: check participant count before minting (<8), or document.
+- Peer cap = **8 total participants**: token endpoint checks participant
+  count (<8) before minting a join token; at/over cap it refuses issuance.
 
 ## Product/UX findings (@research-ux)
 
