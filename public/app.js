@@ -866,6 +866,21 @@ function setChatOpen(open, returnFocus = false) {
   }
 }
 
+function setReactionOpen(open) {
+  if (els.reactionPopover) els.reactionPopover.hidden = !open;
+  if (els.btnReact) {
+    els.btnReact.setAttribute('aria-pressed', String(open));
+    els.btnReact.setAttribute('aria-expanded', String(open));
+  }
+  if (open && els.reactionPopover) {
+    const first = els.reactionPopover.querySelector('.reaction-btn');
+    if (first) first.focus();
+  }
+}
+function reactionPopoverOpen() {
+  return !!(els.reactionPopover && !els.reactionPopover.hidden);
+}
+
 function syncHandControls() {
   if (!els.btnHand) return;
   const raised = !!state.handRaised;
@@ -908,86 +923,6 @@ function handleDataReceived(payload, participant) {
   // Unknown kinds are ignored by design.
 }
 
-if (els.btnChat) els.btnChat.addEventListener('click', () => setChatOpen(!state.chatOpen));
-if (els.btnCloseChat) els.btnCloseChat.addEventListener('click', () => setChatOpen(false, true));
-if (els.formChat) els.formChat.addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if (!els.chatInput) return;
-  const text = els.chatInput.value.trim();
-  if (!text) return;
-  const clipped = text.slice(0, CHAT_MAX_CHARS);
-  els.chatInput.value = '';
-  try {
-    await publishDataMessage({ kind: 'chat', text: clipped });
-    const lp = state.room && state.room.localParticipant;
-    renderChatMessage(lp ? participantDisplayName(lp) : (state.name || 'You'), clipped, true);
-  } catch {
-    els.chatInput.value = text;
-    announce('Couldn’t send your message. Please try again.');
-  }
-});
-function setReactionOpen(open) {
-  if (els.reactionPopover) els.reactionPopover.hidden = !open;
-  if (els.btnReact) {
-    els.btnReact.setAttribute('aria-pressed', String(open));
-    els.btnReact.setAttribute('aria-expanded', String(open));
-  }
-  if (open && els.reactionPopover) {
-    const first = els.reactionPopover.querySelector('.reaction-btn');
-    if (first) first.focus();
-  }
-}
-function reactionPopoverOpen() {
-  return !!(els.reactionPopover && !els.reactionPopover.hidden);
-}
-
-if (els.btnReact) els.btnReact.addEventListener('click', () => setReactionOpen(!reactionPopoverOpen()));
-if (els.reactionPopover) {
-  els.reactionPopover.querySelectorAll('.reaction-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const emoji = btn.dataset.emoji || '';
-      setReactionOpen(false);
-      if (els.btnReact) els.btnReact.focus();
-      if (!ALLOWED_REACTION_SET.has(emoji)) return;
-      try {
-        await publishDataMessage({ kind: 'reaction', emoji });
-        const lp = state.room && state.room.localParticipant;
-        if (lp) showReactionFloat(lp, emoji);
-      } catch {
-        announce('Couldn’t send that reaction.');
-      }
-    });
-  });
-}
-document.addEventListener('click', (ev) => {
-  if (!reactionPopoverOpen()) return;
-  const target = ev.target;
-  if (els.reactionPopover.contains(target) || (els.btnReact && els.btnReact.contains(target))) return;
-  setReactionOpen(false);
-});
-document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape') return;
-  if (reactionPopoverOpen()) { setReactionOpen(false); if (els.btnReact) els.btnReact.focus(); }
-  else if (state.statsOpen) setStatsOpen(false);
-  else if (state.chatOpen) setChatOpen(false, true);
-});
-if (els.btnHand) els.btnHand.addEventListener('click', async () => {
-  const lp = state.room && state.room.localParticipant;
-  if (!lp || state.leaving) return;
-  const next = !state.handRaised;
-  state.handRaised = next;
-  setHandRaised(lp.identity, next);
-  syncHandControls();
-  try {
-    await publishDataMessage({ kind: 'hand', raised: next });
-    announce(next ? 'You raised your hand.' : 'You lowered your hand.');
-  } catch {
-    state.handRaised = !next;
-    setHandRaised(lp.identity, !next);
-    syncHandControls();
-    announce('Couldn’t update your hand. Please try again.');
-  }
-});
 // ---- screen share ----
 function screenShareSupported() {
   return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
@@ -1058,8 +993,214 @@ async function toggleScreenShare() {
   }
 }
 
+// ---- stats panel ----
+function upsertStatsRow(key, text) {
+  let row = state.statsRows.get(key);
+  if (!row) {
+    row = document.createElement('div');
+    row.className = key === '__empty' ? 'stats-row stats-empty' : 'stats-row';
+    state.statsRows.set(key, row);
+    if (els.statsList) els.statsList.appendChild(row);
+  }
+  if (row.textContent !== text) row.textContent = text;
+}
+function clearStatsRows() {
+  state.statsRows.clear();
+  state.statsPrev.clear();
+  if (els.statsList) els.statsList.replaceChildren();
+}
+async function pollStats() {
+  if (!state.statsOpen || !state.room || state.statsInflight) return;
+  state.statsInflight = true;
+  const seen = new Set();
+  try {
+    const room = state.room;
+    const participants = [];
+    if (room.localParticipant) participants.push({ p: room.localParticipant, local: true });
+    if (room.remoteParticipants) {
+      room.remoteParticipants.forEach((p) => participants.push({ p, local: false }));
+    }
+    for (const { p, local } of participants) {
+      if (!state.statsOpen || state.room !== room) break;
+      if (!p || !p.trackPublications) continue;
+      const pubs = [];
+      p.trackPublications.forEach((pub) => {
+        if (pub.kind === Track.Kind.Video && pub.track && typeof pub.track.getRTCStatsReport === 'function') pubs.push(pub);
+      });
+      for (const pub of pubs) {
+        let report = null;
+        try { report = await pub.track.getRTCStatsReport(); } catch { report = null; }
+        if (!report) continue;
+        let width = null; let height = null; let fps = null;
+        let bytes = null; let bytesLabel = '';
+        let rttMs = null; let jitterMs = null;
+        report.forEach((s) => {
+          if (s.type === 'inbound-rtp') {
+            if (s.frameWidth) width = s.frameWidth;
+            if (s.frameHeight) height = s.frameHeight;
+            if (typeof s.framesPerSecond === 'number') fps = s.framesPerSecond;
+            if (typeof s.bytesReceived === 'number') { bytes = s.bytesReceived; bytesLabel = 'bytes received'; }
+          } else if (s.type === 'outbound-rtp') {
+            if (s.frameWidth) width = s.frameWidth;
+            if (s.frameHeight) height = s.frameHeight;
+            if (typeof s.framesPerSecond === 'number') fps = s.framesPerSecond;
+            if (typeof s.bytesSent === 'number') { bytes = s.bytesSent; bytesLabel = 'bytes sent'; }
+          } else if (s.type === 'remote-inbound-rtp') {
+            if (typeof s.roundTripTime === 'number') rttMs = Math.round(s.roundTripTime * 1000);
+            if (typeof s.jitter === 'number') jitterMs = Math.round(s.jitter * 1000);
+          }
+        });
+        const sourceLabel = pub.source === Track.Source.ScreenShare ? 'screen' : 'camera';
+        const key = p.identity + ':' + sourceLabel;
+        seen.add(key);
+        const now = Date.now();
+        let bitrateText = '';
+        if (typeof bytes === 'number') {
+          const prev = state.statsPrev.get(key);
+          if (prev && now > prev.at && bytes >= prev.bytes) {
+            const kbps = Math.round(((bytes - prev.bytes) * 8) / ((now - prev.at) / 1000) / 1000);
+            bitrateText = 'bitrate ' + kbps + ' kbps';
+          } else {
+            bitrateText = bytesLabel + ' ' + bytes;
+          }
+          state.statsPrev.set(key, { bytes, at: now });
+        }
+        const parts = [participantDisplayName(p) + (local ? ' (you)' : '') + ' · ' + sourceLabel];
+        if (width && height) parts.push(width + '×' + height);
+        if (typeof fps === 'number') parts.push(Math.round(fps) + ' fps');
+        if (bitrateText) parts.push(bitrateText);
+        if (rttMs !== null) parts.push('RTT ' + rttMs + ' ms');
+        if (jitterMs !== null) parts.push('jitter ' + jitterMs + ' ms');
+        upsertStatsRow(key, parts.join(' · '));
+      }
+    }
+    if (seen.size === 0 && state.statsOpen && state.room === room) {
+      upsertStatsRow('__empty', 'No video stats yet.');
+      seen.add('__empty');
+    }
+    for (const [key, row] of [...state.statsRows.entries()]) {
+      if (!seen.has(key)) { row.remove(); state.statsRows.delete(key); state.statsPrev.delete(key); }
+    }
+  } catch { /* stats are best-effort; never crash the call UI */ }
+  finally { state.statsInflight = false; }
+}
+function setStatsOpen(open) {
+  state.statsOpen = open;
+  if (els.statsPanel) els.statsPanel.hidden = !open;
+  if (els.btnStats) {
+    els.btnStats.setAttribute('aria-pressed', String(open));
+    els.btnStats.setAttribute('aria-expanded', String(open));
+    els.btnStats.setAttribute('aria-label', open ? 'Hide call stats' : 'Show call stats');
+  }
+  if (open) {
+    clearStatsRows();
+    void pollStats();
+    state.statsTimer = setInterval(() => { void pollStats(); }, 1000);
+  } else {
+    stopStatsPolling();
+  }
+}
+function stopStatsPolling() {
+  if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
+}
+
+function resetCallStage3Ui() {
+  stopStatsPolling();
+  state.statsOpen = false;
+  state.chatOpen = false;
+  state.unreadChat = 0;
+  state.handRaised = false;
+  state.sharing = false;
+  state.handByIdentity.clear();
+  if (els.chatPanel) els.chatPanel.hidden = true;
+  if (els.statsPanel) els.statsPanel.hidden = true;
+  if (els.reactionPopover) els.reactionPopover.hidden = true;
+  if (els.sharePill) els.sharePill.hidden = true;
+  if (els.chatMessages) els.chatMessages.replaceChildren();
+  if (els.chatInput) els.chatInput.value = '';
+  if (els.localHandBadge) els.localHandBadge.hidden = true;
+  if (localReactionOwner.reactionEl) { localReactionOwner.reactionEl.remove(); localReactionOwner.reactionEl = null; }
+  if (localReactionOwner.reactionTimer) { clearTimeout(localReactionOwner.reactionTimer); localReactionOwner.reactionTimer = null; }
+  clearStatsRows();
+  syncChatBadge();
+  syncHandControls();
+  syncShareControls();
+  if (els.btnChat) { els.btnChat.setAttribute('aria-pressed', 'false'); els.btnChat.setAttribute('aria-expanded', 'false'); }
+  if (els.btnReact) { els.btnReact.setAttribute('aria-pressed', 'false'); els.btnReact.setAttribute('aria-expanded', 'false'); }
+  if (els.btnStats) { els.btnStats.setAttribute('aria-pressed', 'false'); els.btnStats.setAttribute('aria-expanded', 'false'); }
+}
+
+// ---- Stage-3 control wiring ----
+if (els.btnChat) els.btnChat.addEventListener('click', () => setChatOpen(!state.chatOpen));
+if (els.btnCloseChat) els.btnCloseChat.addEventListener('click', () => setChatOpen(false, true));
+if (els.formChat) els.formChat.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!els.chatInput) return;
+  const text = els.chatInput.value.trim();
+  if (!text) return;
+  const clipped = text.slice(0, CHAT_MAX_CHARS);
+  els.chatInput.value = '';
+  try {
+    await publishDataMessage({ kind: 'chat', text: clipped });
+    const lp = state.room && state.room.localParticipant;
+    renderChatMessage(lp ? participantDisplayName(lp) : (state.name || 'You'), clipped, true);
+  } catch {
+    els.chatInput.value = text;
+    announce('Couldn’t send your message. Please try again.');
+  }
+});
+if (els.btnReact) els.btnReact.addEventListener('click', () => setReactionOpen(!reactionPopoverOpen()));
+if (els.reactionPopover) {
+  els.reactionPopover.querySelectorAll('.reaction-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const emoji = btn.dataset.emoji || '';
+      setReactionOpen(false);
+      if (els.btnReact) els.btnReact.focus();
+      if (!ALLOWED_REACTION_SET.has(emoji)) return;
+      try {
+        await publishDataMessage({ kind: 'reaction', emoji });
+        const lp = state.room && state.room.localParticipant;
+        if (lp) showReactionFloat(lp, emoji);
+      } catch {
+        announce('Couldn’t send that reaction.');
+      }
+    });
+  });
+}
+document.addEventListener('click', (ev) => {
+  if (!reactionPopoverOpen()) return;
+  const target = ev.target;
+  if (els.reactionPopover.contains(target) || (els.btnReact && els.btnReact.contains(target))) return;
+  setReactionOpen(false);
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape') return;
+  if (reactionPopoverOpen()) { setReactionOpen(false); if (els.btnReact) els.btnReact.focus(); }
+  else if (state.statsOpen) setStatsOpen(false);
+  else if (state.chatOpen) setChatOpen(false, true);
+});
+if (els.btnHand) els.btnHand.addEventListener('click', async () => {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || state.leaving) return;
+  const next = !state.handRaised;
+  state.handRaised = next;
+  setHandRaised(lp.identity, next);
+  syncHandControls();
+  try {
+    await publishDataMessage({ kind: 'hand', raised: next });
+    announce(next ? 'You raised your hand.' : 'You lowered your hand.');
+  } catch {
+    state.handRaised = !next;
+    setHandRaised(lp.identity, !next);
+    syncHandControls();
+    announce('Couldn’t update your hand. Please try again.');
+  }
+});
 if (els.btnShare) els.btnShare.addEventListener('click', () => { void toggleScreenShare(); });
 if (els.btnStopShare) els.btnStopShare.addEventListener('click', () => { void toggleScreenShare(); });
+if (els.btnStats) els.btnStats.addEventListener('click', () => setStatsOpen(!state.statsOpen));
+if (els.btnCloseStats) els.btnCloseStats.addEventListener('click', () => { setStatsOpen(false); els.btnStats.focus(); });
+
 // ---- connection status ----
 function setConnStatus(text, kind) {
   els.connStatusText.textContent = text;
@@ -1252,6 +1393,8 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
         try { await failedRoom.disconnect(); } catch { /* already disconnected */ }
       }
       state.tiles.clear();
+      state.shareTiles.clear();
+      resetCallStage3Ui();
       els.videoGrid.replaceChildren();
       els.callBanner.hidden = true;
       showView('lobby');
@@ -1293,6 +1436,8 @@ async function leaveCall(navigateHome) {
   }
   state.room = null;
   state.tiles.clear();
+  state.shareTiles.clear();
+  resetCallStage3Ui();
   els.videoGrid.replaceChildren();
   els.callBanner.hidden = true;
   els.localPreview.srcObject = null;
@@ -1334,5 +1479,8 @@ window.addEventListener('popstate', route);
 
 // Headings receive focus on view change (programmatic route changes).
 [els.landingHeading, els.invalidHeading, els.lobbyHeading, els.callHeading].forEach((h) => h.setAttribute('tabindex', '-1'));
+
+// Stage-3 initial control state (share support, hand/chat badges).
+resetCallStage3Ui();
 
 route();
