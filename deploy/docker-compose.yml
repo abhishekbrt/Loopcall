@@ -1,17 +1,27 @@
 # LoopCall production stack — see docs/DEPLOYMENT.md (runbook) before first use.
 #
-# Target: a single Linux VM with a public IP (LiveKit uses host networking,
-# which is Linux-only — the same constraint as LiveKit's official generated
-# compose, https://docs.livekit.io/transport/self-hosting/vm/).
+# Target: a single Linux VM with a public IP. LiveKit and Caddy both use
+# host networking (Linux-only) — the official LiveKit VM pattern
+# (https://docs.livekit.io/transport/self-hosting/vm/): Caddy's Layer-4
+# listener binds the host's :443 and routes by SNI to loopback upstreams.
 #
-# Secrets: copy .env.production.example to .env in THIS directory on the VM,
-# fill in real values, `chmod 600 .env`. Compose reads ./.env automatically
-# for ${...} interpolation below. Never commit .env or livekit.generated.yaml.
+# Run every command from the REPO ROOT with explicit paths, e.g.:
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env.production up -d --build
+# (--env-file makes the interpolation source explicit instead of relying on
+# compose auto-discovery of deploy/.env; the file itself is gitignored.)
 #
-# Port exposure: Caddy (80/443) is the only public entry for app + signaling.
-# LiveKit binds the VM host directly (7880 stays host-local behind Caddy;
-# 7881, 3478/udp, 5349, 50000-60000/udp are the public LiveKit ports — see the
-# firewall table in docs/DEPLOYMENT.md). The app publishes no host ports.
+# Secrets: copy .env.production.example to .env.production in THIS directory
+# on the VM, fill real values, `chmod 600 .env.production`, render the two
+# *.generated.yaml configs, and run deploy/check-env.sh until it passes.
+# Never commit .env.production or the rendered configs.
+#
+# Port exposure (host networking binds the VM directly; `ports:` mappings
+# are ignored under host networking, so none are declared for livekit/caddy):
+#   caddy   :443/tcp  (L4 SNI: app HTTPS + livekit wss + TURN/TLS)
+#   livekit :7881/tcp, :3478/udp, :5349/tcp (loopback-only in practice,
+#           reached via Caddy), :50000-60000/udp media, :30000-32000/udp
+#           TURN relay. :7880 signaling stays behind Caddy — never public.
+#   app     publishes 127.0.0.1:3000 only (loopback; host-net Caddy dials it).
 
 services:
   app:
@@ -21,18 +31,21 @@ services:
     restart: unless-stopped
     environment:
       PORT: "3000"
-      LIVEKIT_URL: wss://livekit.${DOMAIN}
-      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in deploy/.env}
-      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in deploy/.env}
+      LIVEKIT_URL: wss://livekit.${DOMAIN:?set DOMAIN in deploy/.env.production}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in deploy/.env.production}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in deploy/.env.production}
     extra_hosts:
       # App -> LiveKit RoomService calls use the public wss:// name derived
       # above; resolve it to the host gateway inside this container so those
       # calls reach Caddy on the host without public-IP hairpin NAT. (The
       # browser, outside this container, keeps using public DNS.)
-      - "livekit.${DOMAIN:?set DOMAIN in deploy/.env}:host-gateway"
+      - "livekit.${DOMAIN:?set DOMAIN in deploy/.env.production}:host-gateway"
     depends_on:
       - livekit
-    # No host ports: only Caddy reaches the app (reverse_proxy app:3000).
+    ports:
+      # Loopback only — NOT public. Host-networked Caddy dials
+      # 127.0.0.1:3000 for the app.* SNI route (deploy/caddy.yaml).
+      - "127.0.0.1:3000:3000"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -48,46 +61,39 @@ services:
     restart: unless-stopped
     # Official VM pattern: host networking for optimal media performance
     # (https://docs.livekit.io/transport/self-hosting/deployment/).
-    # Consequence: ports bind on the VM host directly; do not also publish
-    # them via `ports:` (host networking ignores `ports:` mappings).
     network_mode: host
     command: ["--config", "/etc/livekit/livekit.yaml"]
     volumes:
-      # Rendered from livekit.yaml + .env via envsubst on the VM
+      # Rendered from livekit.yaml + .env.production via envsubst on the VM
       # (see docs/DEPLOYMENT.md). Contains the real API secret — gitignored.
+      # No cert volumes: embedded TURN uses external_tls (Caddy terminates
+      # TLS on :443 and forwards plaintext to :5349 — see livekit.yaml).
       - ./livekit.generated.yaml:/etc/livekit/livekit.yaml:ro
-      # Caddy-provisioned TLS cert/key for turn.${DOMAIN}, used by LiveKit's
-      # embedded TURN/TLS server (turn.cert_file/key_file in livekit.yaml).
-      - caddy_data:/caddy-data:ro
-    # No depends_on: Caddy must obtain the turn.* cert before LiveKit can
-    # load its cert_file, so `caddy` cannot be a hard startup dependency
-    # (and caddy depends_on this service). Start Caddy first and let it
-    # provision certs, then start the rest — DEPLOYMENT.md startup order.
-    # `restart: unless-stopped` also self-heals this ordering on reboot.
+    # No depends_on: nothing here needs a startup ordering now (LiveKit
+    # loads no cert files; Caddy provisioning is asynchronous and only
+    # gates client TLS, not container startup). Caddy depends_on this
+    # service and app, so `up` starts livekit/app first regardless.
 
   caddy:
-    image: caddy:2-alpine
+    # Official LiveKit Layer-4 Caddy build ("Caddy build with Layer4 and
+    # YAML", https://hub.docker.com/r/livekit/caddyl4/tags). Pinned to the
+    # full tag matching `latest` at verification time.
+    image: livekit/caddyl4:v2.11.3
     restart: unless-stopped
-    environment:
-      DOMAIN: ${DOMAIN:?set DOMAIN in deploy/.env}
-      ACME_EMAIL: ${ACME_EMAIL:-ops@example.com}
-    extra_hosts:
-      # LiveKit signaling (7880) lives on the host (host networking), not on
-      # the compose bridge network. On Linux, host.docker.internal must be
-      # mapped to the host gateway explicitly.
-      - "host.docker.internal:host-gateway"
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+    # Host networking (official generated compose): the L4 listener binds
+    # host :443 directly and dials loopback upstreams (127.0.0.1:5349 /
+    # :7880 / :3000). No `ports:` mappings (ignored under host networking);
+    # ACME issuance/renewal happens over TLS-ALPN-01 on :443 for the
+    # `automate` SNI names, so no HTTP/3 (:443/udp) listener exists here.
+    network_mode: host
+    command: ["run", "--config", "/etc/caddy.yaml", "--adapter", "yaml"]
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Rendered from caddy.yaml + DOMAIN via envsubst on the VM (gitignored).
+      - ./caddy.generated.yaml:/etc/caddy.yaml:ro
       - caddy_data:/data
-      - caddy_config:/config
     depends_on:
       - app
       - livekit
 
 volumes:
   caddy_data:
-  caddy_config:

@@ -1,24 +1,36 @@
 # LoopCall LiveKit config — TEMPLATE (placeholders only, safe to commit).
 #
-# Rendered on the VM from deploy/.env (see docs/DEPLOYMENT.md):
+# Rendered on the VM from deploy/.env.production (see docs/DEPLOYMENT.md):
 #   envsubst '$DOMAIN $LIVEKIT_API_KEY $LIVEKIT_API_SECRET' \
-#     < livekit.yaml > livekit.generated.yaml
-#   chmod 600 livekit.generated.yaml
+#     < deploy/livekit.yaml > deploy/livekit.generated.yaml
+#   chmod 600 deploy/livekit.generated.yaml
 # The rendered file contains the real API secret: it is gitignored and must
 # never be committed. Compose mounts it as /etc/livekit/livekit.yaml.
 # (LiveKit config values themselves are literal YAML — there is no native
 # dollar-brace expansion in livekit.yaml, hence the envsubst render step.
 # The key/secret below are quoted so an all-digit hex secret still parses
-# as a string, not a YAML number. The
-# same key/secret pair is passed to the app service via compose env.)
+# as a string, not a YAML number. The same key/secret pair is passed to the
+# app service via compose env — deploy/check-env.sh guards both sides.)
 #
 # TURN: embedded LiveKit TURN only — no separate coturn service. Clients
 # receive TURN credentials from LiveKit signaling (only already-signaled
 # clients can use it: https://docs.livekit.io/transport/self-hosting/deployment/).
-# TURN/TLS terminates in LiveKit on tls_port 5349 with the cert/key Caddy
-# provisioned for turn.${DOMAIN} (stored in the caddy_data volume, mounted
-# read-only at /caddy-data). TURN/UDP listens on 3478. Open both in the
-# firewall (docs/DEPLOYMENT.md). 7880 must stay behind Caddy (not public).
+#
+# TURN/TLS advertisement (important, binary-verified on 1.14.0): LiveKit
+# always advertises turns://turn.DOMAIN:443?transport=tcp to clients —
+# `tls_port` is the *listen* port, not the advertised one. So TLS is
+# terminated by Caddy's Layer-4 listener on :443 (deploy/caddy.yaml, SNI
+# route turn.*) and forwarded plaintext to tls_port here, hence
+# external_tls: true and NO cert_file/key_file in this config (Caddy owns
+# the certs and renewals; LiveKit never loads them). Do not "fix" this by
+# opening 5349 publicly or setting tls_port: 443 — 443 on the host is
+# Caddy's L4 listener, and 5349 must only ever be reached by Caddy via
+# loopback (keep it closed in the firewall; host networking binds it on
+# the host interfaces, so the firewall is the boundary).
+# TURN/UDP listens on 3478. Relay allocations use the pinned UDP range
+# 30000-32000 (1.14's unpinned default is 30000-40000) — the firewall must
+# open exactly the range written here (docs/DEPLOYMENT.md §2).
+# 7880 must stay behind Caddy (not public).
 port: 7880
 log_level: info
 rtc:
@@ -30,11 +42,16 @@ rtc:
   use_external_ip: true
 turn:
   enabled: true
-  # Must match the TLS certificate Caddy obtained for this domain.
+  # Must match the SNI/cert name Caddy terminates TLS for.
   domain: turn.${DOMAIN}
+  # Internal listen port behind Caddy L4 (advertised to clients as :443).
   tls_port: 5349
   udp_port: 3478
-  cert_file: /caddy-data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/turn.${DOMAIN}/turn.${DOMAIN}.crt
-  key_file: /caddy-data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/turn.${DOMAIN}/turn.${DOMAIN}.key
+  external_tls: true
+  # Caddy's L4 proxy prepends a PROXY v2 header (caddy.yaml turn route) so
+  # TURN sees the real client address instead of Caddy's loopback.
+  proxy_protocol: true
+  relay_range_start: 30000
+  relay_range_end: 32000
 keys:
   "${LIVEKIT_API_KEY}": "${LIVEKIT_API_SECRET}"

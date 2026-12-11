@@ -1,0 +1,70 @@
+# LoopCall Caddy config — TEMPLATE (placeholder only, safe to commit).
+#
+# Rendered on the VM from deploy/.env.production (see docs/DEPLOYMENT.md):
+#   envsubst '$DOMAIN' < deploy/caddy.yaml > deploy/caddy.generated.yaml
+# The rendered file is gitignored. Compose mounts it as /etc/caddy.yaml in
+# the livekit/caddyl4 container (the stock Caddy image has no Layer-4
+# routing and there is no Caddyfile syntax for it — hence YAML config).
+#
+# Shape follows LiveKit's official VM generator output: a single Layer-4
+# server on :443 routes by TLS SNI and terminates TLS for each name
+# (certificates auto-provisioned for the `automate` list), then proxies
+# plaintext to loopback upstreams on the host (Caddy runs with host
+# networking, like LiveKit):
+#   turn.DOMAIN    -> 127.0.0.1:5349  (LiveKit embedded TURN, external_tls)
+#   livekit.DOMAIN -> 127.0.0.1:7880  (LiveKit signaling / wss)
+#   app.DOMAIN     -> 127.0.0.1:3000  (LoopCall app, loopback-published)
+# TURN has no ALPN restriction; app/livekit force http/1.1 (the upstreams
+# are HTTP/1.1-only — Node http server and LiveKit signaling).
+logging:
+  logs:
+    default:
+      level: INFO
+storage:
+  module: file_system
+  root: /data
+apps:
+  tls:
+    certificates:
+      automate:
+        - app.${DOMAIN}
+        - livekit.${DOMAIN}
+        - turn.${DOMAIN}
+  layer4:
+    servers:
+      main:
+        listen: [":443"]
+        routes:
+          - match:
+              - tls:
+                  sni: ["turn.${DOMAIN}"]
+            handle:
+              - handler: tls
+              - handler: proxy
+                # Preserve the real client address across the TLS
+                # terminator: LiveKit's embedded TURN (turn.proxy_protocol)
+                # otherwise reports Caddy's loopback address as the
+                # reflexive/XOR-MAPPED address (rejected by Firefox).
+                proxy_protocol: v2
+                upstreams:
+                  - dial: ["127.0.0.1:5349"]
+          - match:
+              - tls:
+                  sni: ["livekit.${DOMAIN}"]
+            handle:
+              - handler: tls
+                connection_policies:
+                  - alpn: ["http/1.1"]
+              - handler: proxy
+                upstreams:
+                  - dial: ["127.0.0.1:7880"]
+          - match:
+              - tls:
+                  sni: ["app.${DOMAIN}"]
+            handle:
+              - handler: tls
+                connection_policies:
+                  - alpn: ["http/1.1"]
+              - handler: proxy
+                upstreams:
+                  - dial: ["127.0.0.1:3000"]
