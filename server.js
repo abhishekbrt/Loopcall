@@ -4,6 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { AccessToken, RoomServiceClient } = require('livekit-server-sdk');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -48,6 +49,7 @@ const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
 };
@@ -227,31 +229,132 @@ function readBody(req) {
   });
 }
 
-function serveFile(res, filePath, isHead) {
-  fs.stat(filePath, (err, stats) => {
-    if (err || !stats.isFile()) {
-      sendNotFound(res, isHead);
-      return;
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    res.statusCode = 200;
-    res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
-    res.setHeader('Content-Length', stats.size);
-    if (isHead) {
-      res.end();
-      return;
-    }
-    const stream = fs.createReadStream(filePath);
-    stream.on('error', () => {
-      if (!res.headersSent) sendNotFound(res, isHead);
-      else res.destroy();
-    });
-    stream.pipe(res);
-  });
+// --- Static file serving: in-memory cache + gzip + ETag revalidation ---
+// Performance policy (Stage 7 PR-A):
+// - The vendor bundle dominates cold transfer (~1.5 MB raw). Serving a
+//   precomputed gzip buffer (level 6, computed once at cache fill) when
+//   the client accepts gzip cuts cold transfer to roughly a quarter.
+// - Cache-Control: /vendor/* is `public, max-age=3600, must-revalidate` --
+//   deliberately NOT `immutable`, because the vendor filename is
+//   unversioned. After max-age (or on reload) the client revalidates and
+//   the strong ETag lets us answer 304 with no body when unchanged, so
+//   deploys with a new bundle still propagate on revalidation while
+//   repeat visits cost ~0 transfer bytes instead of the full bundle.
+// - Everything else static (`/`, `/app.js`, `/styles.css`, other assets)
+//   is `no-cache`: always revalidate, but a matching ETag yields a
+//   bodyless 304, keeping repeat visits cheap without risking stale code.
+// - Cache validation is mtime+size per request (one cheap statSync); the
+//   content-hash ETag is computed only when an entry is (re)filled.
+//   ETag is the sole validator (no If-Modified-Since / Last-Modified).
+const GZIP_MAX_BYTES = 2 * 1024 * 1024;
+const GZIP_MIN_BYTES = 1024; // below this, gzip overhead buys ~nothing
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.txt']);
+const staticCache = new Map(); // filePath -> { mtimeMs, size, raw, gzip, etag }
+
+function cacheControlFor(filePath) {
+  const rel = path.relative(PUBLIC_DIR, filePath);
+  if (rel.startsWith(`vendor${path.sep}`)) {
+    return 'public, max-age=3600, must-revalidate';
+  }
+  return 'no-cache';
 }
 
-function serveIndex(res, isHead) {
-  serveFile(res, path.join(PUBLIC_DIR, 'index.html'), isHead);
+function getCachedFile(filePath) {
+  let stats;
+  try {
+    stats = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stats.isFile()) return null;
+  const cached = staticCache.get(filePath);
+  if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+    return cached;
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath);
+  } catch {
+    return null;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  let gzip = null;
+  if (COMPRESSIBLE_EXTS.has(ext) && raw.length >= GZIP_MIN_BYTES && raw.length <= GZIP_MAX_BYTES) {
+    try {
+      gzip = zlib.gzipSync(raw, { level: 6 });
+    } catch {
+      gzip = null;
+    }
+  }
+  // Strong validator: quoted sha256 hex prefix of the raw content,
+  // computed once at cache fill; changes iff the bytes change.
+  const etag = `"${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32)}"`;
+  const entry = { mtimeMs: stats.mtimeMs, size: stats.size, raw, gzip, etag };
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+function acceptsGzip(req) {
+  const header = req && req.headers && req.headers['accept-encoding'];
+  if (!header || typeof header !== 'string') return false;
+  for (const part of header.split(',')) {
+    const pieces = part.split(';').map((s) => s.trim().toLowerCase());
+    if (pieces[0] !== 'gzip') continue;
+    // Honor an explicit refusal (`gzip;q=0`); any other q still accepts.
+    if (pieces.slice(1).some((p) => /^q=0(\.0*)?$/.test(p))) return false;
+    return true;
+  }
+  return false;
+}
+
+function ifNoneMatchHits(req, etag) {
+  const header = req && req.headers && req.headers['if-none-match'];
+  if (!header || typeof header !== 'string') return false;
+  if (header.trim() === '*') return true;
+  for (let candidate of header.split(',')) {
+    candidate = candidate.trim();
+    if (candidate.startsWith('W/')) candidate = candidate.slice(2).trim();
+    if (candidate === etag) return true;
+  }
+  return false;
+}
+
+function serveFile(req, res, filePath, isHead) {
+  const entry = getCachedFile(filePath);
+  if (!entry) {
+    sendNotFound(res, isHead);
+    return;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const cacheControl = cacheControlFor(filePath);
+  // Conditional hit: 304 with ETag + Cache-Control and an empty body.
+  // Security headers set by the top-level handler apply here too.
+  if (ifNoneMatchHits(req, entry.etag)) {
+    res.statusCode = 304;
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('Cache-Control', cacheControl);
+    if (entry.gzip) res.setHeader('Vary', 'Accept-Encoding');
+    res.end();
+    return;
+  }
+  const useGzip = Boolean(entry.gzip && acceptsGzip(req));
+  const body = useGzip ? entry.gzip : entry.raw;
+  res.statusCode = 200;
+  res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+  res.setHeader('Content-Length', body.length);
+  res.setHeader('ETag', entry.etag);
+  res.setHeader('Cache-Control', cacheControl);
+  if (entry.gzip) res.setHeader('Vary', 'Accept-Encoding');
+  if (useGzip) res.setHeader('Content-Encoding', 'gzip');
+  if (isHead) {
+    res.end();
+    return;
+  }
+  res.end(body);
+}
+
+function serveIndex(req, res, isHead) {
+  serveFile(req, res, path.join(PUBLIC_DIR, 'index.html'), isHead);
 }
 
 // Resolve a decoded URL path inside PUBLIC_DIR; null on traversal.
@@ -410,12 +513,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' || isHead) {
       if (pathname === '/') {
-        serveIndex(res, isHead);
+        serveIndex(req, res, isHead);
         return;
       }
       if (pathname.startsWith('/r/')) {
         const roomId = pathname.slice('/r/'.length);
-        if (ROOM_ID_RE.test(roomId)) serveIndex(res, isHead);
+        if (ROOM_ID_RE.test(roomId)) serveIndex(req, res, isHead);
         else sendNotFound(res, isHead);
         return;
       }
@@ -431,7 +534,7 @@ const server = http.createServer(async (req, res) => {
         sendNotFound(res, isHead);
         return;
       }
-      serveFile(res, resolved, isHead);
+      serveFile(req, res, resolved, isHead);
       return;
     }
 
