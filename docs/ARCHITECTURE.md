@@ -1,6 +1,9 @@
 # Architecture decision gate (Stage 1)
 
-Status: **pending research spike** — decision deadline ~35 min after kickoff.
+Status: **DECIDED — LiveKit** (spike PASS, 2026-12-11, ~2 min wall clock).
+Build path: PROTOCOL v0.2 in `PROTOCOL.md`. Research synthesis:
+`docs/RESEARCH.md`. Mesh v0.1 was the fallback and is superseded;
+mediasoup rejected for this timebox.
 
 ## Candidates
 
@@ -14,12 +17,22 @@ Status: **pending research spike** — decision deadline ~35 min after kickoff.
      "we built it" learning, demo depends on that binary running on the box.
 3. **mediasoup SFU** — powerful but lowest-level; too much to hand-roll in 3h.
 
-## Spike gate (go/no-go, timeboxed)
+## Spike gate (go/no-go, timeboxed) — OUTCOME: PASS
 
-- [ ] LiveKit server binary runs on this box, serves a room, 2 browser clients
-      publish/subscribe fake-media video.
-- [ ] If spike passes comfortably → SFU build path for Stage 2+.
-- [ ] If spike stalls → mesh path (PROTOCOL v0.1) with SFU as documented roadmap.
+PASS required **all of** (partial pass = fail): binary stays up on
+7880/tcp + 7881/tcp + 7882/udp; token JWT grant room matches; two fake-media
+Chromium clients publish/subscribe with remote `readyState>=2` and
+`bytesReceived>0` both ways; mute toggle reflected remotely;
+join→first-remote-frame <5 s recorded.
+
+Evidence (spike run, livekit-server 1.14.0, livekit-client 2.26.3,
+livekit-server-sdk 2.20.2, system Chrome + playwright-core fake media):
+all criteria passed — remote audio+video both ways (video 320px,
+readyState 4, bytesReceived growing), `TrackMuted` reflected within ms,
+data chat round-trip <300 ms, first remote frame Bob 381 ms / Alice 991 ms.
+→ Build on LiveKit (PROTOCOL v0.2). Fallback triggers (if it had stalled:
+binary/bind failure, token loop >10 min, client dist unservable, tracks not
+flowing on loopback, clock cap) were not hit.
 
 ## Cross-cutting requirements (either path)
 
