@@ -90,7 +90,7 @@ unused coturn container would only add an untested attack surface.
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` (repo root) | App image: `node:22-alpine`, `npm ci --omit=dev`, copies `server.js` + `public/`, runs as `node`, `EXPOSE 3000`. No build step (client is static + vendored). |
+| `Dockerfile` (repo root) | App image: `node:22-alpine`, `npm ci --omit=dev`, copies `server.js` + `public/`, generates `public/vendor/` in-image (`node scripts/prepare-vendor.mjs`), runs as `node`, `EXPOSE 3000`. No bundler (client is static; the LiveKit bundle is generated from the dependency, not committed). |
 | `.dockerignore` | Lean build context; excludes `tools/`, `test/`, `docs/`, `.git`, and any local env files. |
 | `deploy/docker-compose.yml` | `app` (build `..`, `/health` healthcheck, loopback-only `127.0.0.1:3000` publish), `livekit` (`livekit/livekit-server:v1.14.0`, host network, `--config /etc/livekit/livekit.yaml`), `caddy` (`livekit/caddyl4:v2.11.3`, host network, `run --config /etc/caddy.yaml --adapter yaml`, `caddy_data` volume). No `ports:` on host-networked services (ignored there). |
 | `deploy/livekit.yaml` | Committed **template** (placeholders only). Rendered on the VM to `livekit.generated.yaml` by `envsubst` (see §4). |

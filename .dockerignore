@@ -3,12 +3,14 @@
 .git
 .github
 node_modules
+public/vendor
 tools
 test
 test-results
 playwright-report
 docs
-scripts
+scripts/*
+!scripts/prepare-vendor.mjs
 deploy
 .env
 .env.*

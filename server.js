@@ -563,6 +563,9 @@ if (require.main === module) {
   }
   const port = process.env.PORT ? Number(process.env.PORT) : 3000;
   const listenPort = Number.isFinite(port) && port >= 0 ? port : 3000;
+  if (!fs.existsSync(path.join(PUBLIC_DIR, 'vendor', 'livekit-client.esm.mjs'))) {
+    console.warn('public/vendor/livekit-client.esm.mjs missing — run npm install to generate it');
+  }
   server.listen(listenPort, '0.0.0.0', () => {
     console.log(`LoopCall listening on port ${listenPort}`);
   });

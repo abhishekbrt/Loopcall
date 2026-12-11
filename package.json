@@ -6,6 +6,8 @@
   "main": "server.js",
   "type": "commonjs",
   "scripts": {
+    "build:vendor": "node scripts/prepare-vendor.mjs",
+    "prepare": "node scripts/prepare-vendor.mjs",
     "start": "node server.js",
     "dev:livekit": "./tools/livekit-server --dev",
     "test": "node test/integration.mjs",
