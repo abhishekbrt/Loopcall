@@ -20,6 +20,7 @@ const state = {
   pin: '',
   roomId: '',
   lk: null, // loaded LiveKit module namespace (see loadLiveKit); null until intent/join
+  createdToken: null, // memory-only {roomId,url,token,name,pin} from landing Create, reused at lobby Join
   audioOnly: false,
   previewStream: null,
   room: null,
@@ -271,6 +272,7 @@ function roomIdFromPath(pathname) {
 
 function enterLobby(roomId) {
   state.roomId = roomId;
+  if (state.createdToken && state.createdToken.roomId !== roomId) state.createdToken = null;
   els.lobbyRoomCode.textContent = roomId;
   els.callRoomCode.textContent = roomId;
   els.callHeadingCode.textContent = roomId;
@@ -290,6 +292,7 @@ function enterLobby(roomId) {
 }
 
 function enterLanding() {
+  state.createdToken = null; // landing re-entry: next join mints fresh
   els.createName.value = state.name || '';
   els.joinName.value = state.name || '';
   els.createPin.value = '';
@@ -341,11 +344,15 @@ $('#form-create').addEventListener('submit', async (ev) => {
         : 'Couldn’t create a room just now — try again in a moment.');
       return;
     }
-    // Enter the lobby in-page; the token from create is not used — pressing
-    // “Join call” in the lobby requests a fresh join token. Name/PIN stay in
-    // memory only so the lobby is pre-filled.
+    // Enter the lobby in-page. Keep the create token in memory so pressing
+    // “Join call” with the same name/PIN can reuse it instead of minting a
+    // second token for the same room (never persisted; cleared on
+    // Leave/landing re-entry — see enterLanding/leaveCall).
     state.name = name;
     state.pin = pin;
+    state.createdToken = (typeof data.url === 'string' && typeof data.token === 'string')
+      ? { roomId: data.roomId, url: data.url, token: data.token, name, pin }
+      : null;
     state.previewStream = null;
     state.audioOnly = false;
     history.pushState({}, '', '/r/' + data.roomId);
@@ -1258,6 +1265,12 @@ async function publishLocalTracks(room, lk) {
     ? state.previewStream.getTracks().filter((t) => t.readyState === 'live')
     : [];
   if (livePreviewTracks.length > 0) {
+    // NOTE: preview tracks are published sequentially on purpose. A
+    // parallel (Promise.allSettled) variant was measured and rejected:
+    // it delayed the other participant's first frame by ~1s in ~75% of
+    // paired runs (Bob-sees-Alice median 1336ms vs 290ms sequential,
+    // N=20 each, dynacast held constant) for a sub-ms publish saving on
+    // loopback. See PR body experiment disclosure.
     for (const track of livePreviewTracks) {
       try {
         if (track.kind === 'video') {
@@ -1411,13 +1424,19 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
     // already be in flight from Enable-media/intent preload). The token
     // promise is wrapped so a network failure stays distinguishable from
     // an import failure, which Promise.all would otherwise conflate.
+    // Reuse the landing-Create token when room+name+PIN are unchanged
+    // (skips a redundant POST /token mint); any change refetches as before.
+    const ct = state.createdToken;
+    const canReuse = !!ct && ct.roomId === state.roomId && ct.name === name && ct.pin === pin;
     let lk;
     let tokenResult;
     try {
-      const tokenPromise = postToken(payload).then(
-        (r) => r,
-        () => ({ res: null, data: null, networkError: true })
-      );
+      const tokenPromise = canReuse
+        ? Promise.resolve({ res: { ok: true, status: 200 }, data: { url: ct.url, token: ct.token } })
+        : postToken(payload).then(
+            (r) => r,
+            () => ({ res: null, data: null, networkError: true })
+          );
       [lk, tokenResult] = await Promise.all([loadLiveKit(), tokenPromise]);
     } catch {
       // loadLiveKit has cleared its cached promise, so a retry re-imports.
@@ -1449,6 +1468,7 @@ $('#form-lobby').addEventListener('submit', async (ev) => {
       // leave ghost tiles behind for the next join attempt.
       const failedRoom = state.room;
       state.room = null;
+      state.createdToken = null; // consumed/failed token: a retry mints fresh
       if (failedRoom) {
         try { await failedRoom.disconnect(); } catch { /* already disconnected */ }
       }
@@ -1504,6 +1524,7 @@ async function leaveCall(navigateHome) {
   els.localPreview.hidden = false;
   els.localAvatar.hidden = true;
   state.pin = '';
+  state.createdToken = null;
   state.joining = false;
   state.leaving = false;
   if (navigateHome) {
