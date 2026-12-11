@@ -794,6 +794,136 @@ els.btnCamera.addEventListener('click', async () => {
 
 els.btnLeave.addEventListener('click', () => { void leaveCall(true); });
 
+// ---- Stage-3 data messages (chat / reactions / hand) ----
+// One mechanism for all three: reliable publishData on topic 'loopcall'
+// (PROTOCOL v0.2). Hand state is NOT mirrored via participant attributes.
+// Packets are not buffered/replayed by LiveKit: no chat history — a new
+// joiner starts with an empty chat. That is the documented limitation.
+async function publishDataMessage(obj) {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || typeof lp.publishData !== 'function') throw new Error('not connected');
+  const data = new TextEncoder().encode(JSON.stringify(obj));
+  await lp.publishData(data, { reliable: true, topic: DATA_TOPIC });
+}
+
+function chatTimestamp() {
+  try { return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+  catch { return ''; }
+}
+
+function renderChatMessage(name, text, own) {
+  if (!els.chatMessages) return;
+  const empty = els.chatMessages.querySelector('.chat-empty');
+  if (empty) empty.remove();
+  const row = document.createElement('div');
+  row.className = own ? 'chat-msg own' : 'chat-msg';
+  const meta = document.createElement('div');
+  meta.className = 'chat-meta';
+  const sender = document.createElement('span');
+  sender.className = 'chat-sender';
+  sender.textContent = name;
+  const time = document.createElement('span');
+  time.className = 'chat-time';
+  time.textContent = chatTimestamp();
+  meta.appendChild(sender);
+  meta.appendChild(time);
+  const body = document.createElement('div');
+  body.className = 'chat-text';
+  body.textContent = text;
+  row.appendChild(meta);
+  row.appendChild(body);
+  els.chatMessages.appendChild(row);
+  while (els.chatMessages.children.length > 200) els.chatMessages.firstElementChild.remove();
+  els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+}
+
+function syncChatBadge() {
+  const n = state.unreadChat;
+  if (els.chatUnread) {
+    els.chatUnread.hidden = n === 0;
+    els.chatUnread.textContent = n > 99 ? '99+' : String(n);
+  }
+  if (els.btnChat) {
+    els.btnChat.setAttribute('aria-label', n > 0 ? 'Chat, ' + n + ' unread messages' : 'Chat');
+  }
+}
+
+function setChatOpen(open, returnFocus = false) {
+  state.chatOpen = open;
+  if (els.chatPanel) els.chatPanel.hidden = !open;
+  if (els.btnChat) {
+    els.btnChat.setAttribute('aria-pressed', String(open));
+    els.btnChat.setAttribute('aria-expanded', String(open));
+  }
+  if (open) {
+    state.unreadChat = 0;
+    syncChatBadge();
+    if (els.chatInput) els.chatInput.focus();
+  } else if (returnFocus && els.btnChat) {
+    els.btnChat.focus();
+  }
+}
+
+function syncHandControls() {
+  if (!els.btnHand) return;
+  const raised = !!state.handRaised;
+  els.btnHand.setAttribute('aria-pressed', String(raised));
+  const label = raised ? 'Lower hand' : 'Raise hand';
+  els.btnHand.setAttribute('aria-label', label);
+  const textEl = els.btnHand.querySelector('.control-text');
+  if (textEl) textEl.textContent = label;
+}
+
+function setHandRaised(identity, raised) {
+  state.handByIdentity.set(identity, !!raised);
+  applyHandState(identity);
+}
+
+// Defensive receive path: any malformed payload / wrong types / unknown
+// kind is ignored. All rendering below uses textContent only.
+function handleDataReceived(payload, participant) {
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(payload));
+  } catch { return; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const senderId = (participant && participant.identity) || '';
+  const senderName = participantDisplayName(participant);
+  if (parsed.kind === 'chat') {
+    if (typeof parsed.text !== 'string') return;
+    const text = parsed.text.trim();
+    if (!text || text.length > CHAT_MAX_CHARS) return;
+    renderChatMessage(senderName, text, false);
+    if (!state.chatOpen) { state.unreadChat += 1; syncChatBadge(); }
+  } else if (parsed.kind === 'reaction') {
+    if (typeof parsed.emoji !== 'string' || !ALLOWED_REACTION_SET.has(parsed.emoji)) return;
+    showReactionFloat(participant, parsed.emoji);
+  } else if (parsed.kind === 'hand') {
+    if (typeof parsed.raised !== 'boolean' || !senderId) return;
+    setHandRaised(senderId, parsed.raised);
+    announce(senderName + (parsed.raised ? ' raised their hand.' : ' lowered their hand.'));
+  }
+  // Unknown kinds are ignored by design.
+}
+
+if (els.btnChat) els.btnChat.addEventListener('click', () => setChatOpen(!state.chatOpen));
+if (els.btnCloseChat) els.btnCloseChat.addEventListener('click', () => setChatOpen(false, true));
+if (els.formChat) els.formChat.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!els.chatInput) return;
+  const text = els.chatInput.value.trim();
+  if (!text) return;
+  const clipped = text.slice(0, CHAT_MAX_CHARS);
+  els.chatInput.value = '';
+  try {
+    await publishDataMessage({ kind: 'chat', text: clipped });
+    const lp = state.room && state.room.localParticipant;
+    renderChatMessage(lp ? participantDisplayName(lp) : (state.name || 'You'), clipped, true);
+  } catch {
+    els.chatInput.value = text;
+    announce('Couldn’t send your message. Please try again.');
+  }
+});
 // ---- connection status ----
 function setConnStatus(text, kind) {
   els.connStatusText.textContent = text;
@@ -882,6 +1012,10 @@ async function connectToRoom(url, token) {
     const tile = ensureTile(p, isShare);
     if (pub.kind === Track.Kind.Video) { tile.videoMuted = false; syncTileAvatar(tile); }
     updateMicIndicator(tile, p);
+  });
+  room.on(RoomEvent.DataReceived, (payload, participant) => {
+    if (!participant || participant === room.localParticipant) return;
+    handleDataReceived(payload, participant);
   });
   room.on(RoomEvent.LocalTrackPublished, () => { updateLocalPip(); syncControls(); });
   room.on(RoomEvent.LocalTrackUnpublished, () => { updateLocalPip(); syncControls(); });
