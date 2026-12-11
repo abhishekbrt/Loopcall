@@ -763,6 +763,7 @@ function syncControls() {
   els.btnCamera.setAttribute('aria-pressed', String(!camOn));
   els.btnCamera.setAttribute('aria-label', camOn ? 'Turn camera off' : 'Turn camera on');
   els.btnCamera.querySelector('.control-text').textContent = camOn ? 'Camera off' : 'Camera on';
+  syncHandControls();
 }
 
 els.btnMic.addEventListener('click', async () => {
@@ -922,6 +923,68 @@ if (els.formChat) els.formChat.addEventListener('submit', async (ev) => {
   } catch {
     els.chatInput.value = text;
     announce('Couldn’t send your message. Please try again.');
+  }
+});
+function setReactionOpen(open) {
+  if (els.reactionPopover) els.reactionPopover.hidden = !open;
+  if (els.btnReact) {
+    els.btnReact.setAttribute('aria-pressed', String(open));
+    els.btnReact.setAttribute('aria-expanded', String(open));
+  }
+  if (open && els.reactionPopover) {
+    const first = els.reactionPopover.querySelector('.reaction-btn');
+    if (first) first.focus();
+  }
+}
+function reactionPopoverOpen() {
+  return !!(els.reactionPopover && !els.reactionPopover.hidden);
+}
+
+if (els.btnReact) els.btnReact.addEventListener('click', () => setReactionOpen(!reactionPopoverOpen()));
+if (els.reactionPopover) {
+  els.reactionPopover.querySelectorAll('.reaction-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const emoji = btn.dataset.emoji || '';
+      setReactionOpen(false);
+      if (els.btnReact) els.btnReact.focus();
+      if (!ALLOWED_REACTION_SET.has(emoji)) return;
+      try {
+        await publishDataMessage({ kind: 'reaction', emoji });
+        const lp = state.room && state.room.localParticipant;
+        if (lp) showReactionFloat(lp, emoji);
+      } catch {
+        announce('Couldn’t send that reaction.');
+      }
+    });
+  });
+}
+document.addEventListener('click', (ev) => {
+  if (!reactionPopoverOpen()) return;
+  const target = ev.target;
+  if (els.reactionPopover.contains(target) || (els.btnReact && els.btnReact.contains(target))) return;
+  setReactionOpen(false);
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape') return;
+  if (reactionPopoverOpen()) { setReactionOpen(false); if (els.btnReact) els.btnReact.focus(); }
+  else if (state.statsOpen) setStatsOpen(false);
+  else if (state.chatOpen) setChatOpen(false, true);
+});
+if (els.btnHand) els.btnHand.addEventListener('click', async () => {
+  const lp = state.room && state.room.localParticipant;
+  if (!lp || state.leaving) return;
+  const next = !state.handRaised;
+  state.handRaised = next;
+  setHandRaised(lp.identity, next);
+  syncHandControls();
+  try {
+    await publishDataMessage({ kind: 'hand', raised: next });
+    announce(next ? 'You raised your hand.' : 'You lowered your hand.');
+  } catch {
+    state.handRaised = !next;
+    setHandRaised(lp.identity, !next);
+    syncHandControls();
+    announce('Couldn’t update your hand. Please try again.');
   }
 });
 // ---- connection status ----
